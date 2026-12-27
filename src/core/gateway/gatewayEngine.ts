@@ -25,6 +25,10 @@ import {
   redactSecretsInText,
   updateAccountVerification
 } from "./gatewayStore";
+import { outboundFetch } from "../security/outboundTransport";
+import { providerAllowsPrivate } from "../security/securityPolicy";
+import { endpointResilience, parseRetryAfterMs } from "./endpointResilience";
+import type { UnifiedToolCall, UnifiedToolDefinition } from "./translator";
 
 export interface GatewayExecutionRequest {
   model: string;
@@ -37,6 +41,8 @@ export interface GatewayExecutionRequest {
   aloKeyId: string;
   aloKeyName: string;
   projectScope?: string;
+  tools?: UnifiedToolDefinition[];
+  toolChoice?: unknown;
 }
 
 export interface GatewayExecutionResponse {
@@ -49,6 +55,7 @@ export interface GatewayExecutionResponse {
   comboId?: string;
   content: string;
   reasoning?: string;
+  toolCalls?: UnifiedToolCall[];
   inputTokens: number;
   outputTokens: number;
   tokenSource: "provider_reported" | "estimated";
@@ -269,6 +276,95 @@ function estimateUsdCost(
   return { cost: Number(cost.toFixed(6)), saved: 0 };
 }
 
+function parseToolArgs(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {}
+  }
+  return {};
+}
+
+function toAnthropicMessages(messages: NormalizedMessage[]) {
+  const out: Array<{ role: "user" | "assistant"; content: any }> = [];
+  for (const m of messages) {
+    if (m.role === "system") continue;
+    if (m.role === "tool") {
+      out.push({
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: m.tool_call_id || "unknown",
+            content: m.content || ""
+          }
+        ]
+      });
+      continue;
+    }
+    if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
+      const blocks: any[] = [];
+      if (m.content) blocks.push({ type: "text", text: m.content });
+      for (const tc of m.tool_calls) {
+        blocks.push({
+          type: "tool_use",
+          id: tc.id,
+          name: tc.function.name,
+          input: parseToolArgs(tc.function.arguments)
+        });
+      }
+      out.push({ role: "assistant", content: blocks });
+      continue;
+    }
+    out.push({ role: m.role === "assistant" ? "assistant" : "user", content: m.content || " " });
+  }
+  return out;
+}
+
+function toOpenAiMessages(messages: NormalizedMessage[]) {
+  return messages.map((m) => {
+    if (m.role === "tool") {
+      return {
+        role: "tool",
+        tool_call_id: m.tool_call_id || "unknown",
+        content: m.content || ""
+      };
+    }
+    if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
+      return {
+        role: "assistant",
+        content: m.content || null,
+        tool_calls: m.tool_calls
+      };
+    }
+    return { role: m.role, content: m.content };
+  });
+}
+
+function toOpenAiToolChoice(choice: unknown): unknown {
+  if (!choice || typeof choice !== "object") return choice;
+  const c = choice as Record<string, unknown>;
+  if (c.type === "auto") return "auto";
+  if (c.type === "any") return "required";
+  if (c.type === "tool" && typeof c.name === "string") {
+    return { type: "function", function: { name: c.name } };
+  }
+  return choice;
+}
+
+function toAnthropicToolChoice(choice: unknown): unknown {
+  if (choice === "auto") return { type: "auto" };
+  if (choice === "required") return { type: "any" };
+  if (choice && typeof choice === "object" && (choice as any).type === "function" && (choice as any).function?.name) {
+    return { type: "tool", name: (choice as any).function.name };
+  }
+  return choice;
+}
+
 async function dispatchUpstreamCall(params: {
   provider: string;
   model: string;
@@ -278,18 +374,34 @@ async function dispatchUpstreamCall(params: {
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  tools?: UnifiedToolDefinition[];
+  toolChoice?: unknown;
 }): Promise<{
   ok: boolean;
   status: number;
   content: string;
   reasoning?: string;
+  toolCalls?: UnifiedToolCall[];
   inputTokens?: number;
   outputTokens?: number;
   rateLimitQuota?: Partial<ConfirmedProviderQuota>;
+  retryAfterMs?: number;
   error?: string;
 }> {
-  const { provider, model, apiKey, baseUrl, messages, temperature = 0.6, maxTokens = 4096, timeoutMs = 45000 } = params;
+  const {
+    provider,
+    model,
+    apiKey,
+    baseUrl,
+    messages,
+    temperature = 0.6,
+    maxTokens = 4096,
+    timeoutMs = 45000,
+    tools,
+    toolChoice
+  } = params;
   const spec = findProviderSpec(provider);
+  const allowPrivate = providerAllowsPrivate(provider, { explicitBaseUrl: baseUrl });
 
   try {
     const useGoogleNative =
@@ -348,9 +460,7 @@ async function dispatchUpstreamCall(params: {
       if (!isSafeUpstreamUrl(url)) return { ok: false, status: 400, content: "", error: "Blocked unsafe upstream URL" };
 
       const systemText = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
-      const anthropicMsgs = messages
-        .filter((m) => m.role !== "system")
-        .map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content || " " }));
+      const anthropicMsgs = toAnthropicMessages(messages);
 
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
@@ -358,32 +468,55 @@ async function dispatchUpstreamCall(params: {
       };
       if (apiKey) headers["x-api-key"] = apiKey;
 
-      const r = await fetch(url, {
+      const bodyPayload: Record<string, unknown> = {
+        model,
+        system: systemText || undefined,
+        messages: anthropicMsgs.length ? anthropicMsgs : [{ role: "user", content: "Hello" }],
+        max_tokens: maxTokens,
+        temperature
+      };
+      if (tools && tools.length > 0) {
+        bodyPayload.tools = tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          input_schema: t.input_schema
+        }));
+        if (toolChoice) bodyPayload.tool_choice = toAnthropicToolChoice(toolChoice);
+      }
+
+      const r = await outboundFetch(url, {
         method: "POST",
         headers,
-        body: JSON.stringify({
-          model,
-          system: systemText || undefined,
-          messages: anthropicMsgs.length ? anthropicMsgs : [{ role: "user", content: "Hello" }],
-          max_tokens: maxTokens,
-          temperature
-        }),
-        signal: AbortSignal.timeout(timeoutMs)
+        body: JSON.stringify(bodyPayload),
+        allowPrivate,
+        allowHttp: true,
+        timeoutMs
       });
 
       const rlQuota = extractRateLimitHeaders(r.headers);
+      const retryAfterMs = parseRetryAfterMs(r.headers.get("retry-after"));
       const txt = await r.text();
       if (!r.ok) {
-        return { ok: false, status: r.status, content: "", rateLimitQuota: rlQuota, error: redactSecretsInText(txt).slice(0, 220) };
+        return { ok: false, status: r.status, content: "", rateLimitQuota: rlQuota, retryAfterMs, error: redactSecretsInText(txt).slice(0, 220) };
       }
       const data = JSON.parse(txt);
-      const content = Array.isArray(data.content)
-        ? data.content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n")
-        : "";
+      const blocks = Array.isArray(data.content) ? data.content : [];
+      const content = blocks
+        .filter((b: any) => b.type === "text")
+        .map((b: any) => b.text)
+        .join("\n");
+      const toolCalls: UnifiedToolCall[] = blocks
+        .filter((b: any) => b.type === "tool_use" && b.name)
+        .map((b: any) => ({
+          id: String(b.id || `toolu_${crypto.randomBytes(6).toString("hex")}`),
+          name: String(b.name),
+          arguments: parseToolArgs(b.input)
+        }));
       return {
         ok: true,
         status: r.status,
         content,
+        toolCalls: toolCalls.length ? toolCalls : undefined,
         inputTokens: data.usage?.input_tokens,
         outputTokens: data.usage?.output_tokens,
         rateLimitQuota: rlQuota
@@ -405,20 +538,36 @@ async function dispatchUpstreamCall(params: {
       headers["X-Title"] = "ALO Unified API Gateway";
     }
 
-    const r = await fetch(url, {
+    const openAiPayload: Record<string, unknown> = {
+      model,
+      messages: toOpenAiMessages(messages),
+      temperature,
+      max_tokens: maxTokens,
+      stream: false
+    };
+    if (tools && tools.length > 0) {
+      openAiPayload.tools = tools.map((t) => ({
+        type: "function",
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.input_schema
+        }
+      }));
+      if (toolChoice) openAiPayload.tool_choice = toOpenAiToolChoice(toolChoice);
+    }
+
+    const r = await outboundFetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        model,
-        messages: messages.map((m) => ({ role: m.role, content: m.content })),
-        temperature,
-        max_tokens: maxTokens,
-        stream: false
-      }),
-      signal: AbortSignal.timeout(timeoutMs)
+      body: JSON.stringify(openAiPayload),
+      allowPrivate,
+      allowHttp: true,
+      timeoutMs
     });
 
     const rlQuota = extractRateLimitHeaders(r.headers);
+    const retryAfterMs = parseRetryAfterMs(r.headers.get("retry-after"));
     const txt = await r.text();
     if (!r.ok) {
       let msg = txt;
@@ -431,19 +580,30 @@ async function dispatchUpstreamCall(params: {
         status: r.status,
         content: "",
         rateLimitQuota: rlQuota,
+        retryAfterMs,
         error: redactSecretsInText(String(msg)).slice(0, 240)
       };
     }
 
     const data = JSON.parse(txt);
     const messageObj = data?.choices?.[0]?.message;
-    const content = messageObj?.content || data?.response || "";
+    const content = typeof messageObj?.content === "string" ? messageObj.content : data?.response || "";
     const reasoning = messageObj?.reasoning_content || undefined;
+    const toolCalls: UnifiedToolCall[] = Array.isArray(messageObj?.tool_calls)
+      ? messageObj.tool_calls
+          .filter((tc: any) => tc?.function?.name)
+          .map((tc: any) => ({
+            id: String(tc.id || `call_${crypto.randomBytes(6).toString("hex")}`),
+            name: String(tc.function.name),
+            arguments: parseToolArgs(tc.function.arguments)
+          }))
+      : [];
     return {
       ok: true,
       status: r.status,
       content,
       reasoning,
+      toolCalls: toolCalls.length ? toolCalls : undefined,
       inputTokens: data?.usage?.prompt_tokens,
       outputTokens: data?.usage?.completion_tokens,
       rateLimitQuota: rlQuota
@@ -526,8 +686,17 @@ export async function verifyAccountConnection(accountId: string): Promise<{
       throw new Error("Blocked unsafe upstream URL");
     }
 
-    const r = await fetch(modelsUrl, { headers, signal: AbortSignal.timeout(12000) });
+    const allowPrivate = providerAllowsPrivate(provider, { explicitBaseUrl: account.baseUrl });
+    const r = await outboundFetch(modelsUrl, {
+      method: "GET",
+      headers,
+      allowPrivate,
+      allowHttp: true,
+      timeoutMs: 12000,
+      maxBytes: 4 * 1024 * 1024
+    });
     const rlHeaders = extractRateLimitHeaders(r.headers);
+    const retryAfterMs = parseRetryAfterMs(r.headers.get("retry-after"));
     const rawText = await r.text();
 
     if (!r.ok) {
@@ -546,6 +715,15 @@ export async function verifyAccountConnection(accountId: string): Promise<{
         providerQuota: quota,
         lastError: cleanErr
       });
+      if (account.baseUrl) {
+        endpointResilience.recordFailure({
+          baseUrl: account.baseUrl,
+          statusCode: r.status,
+          error: cleanErr,
+          latencyMs: Date.now() - start,
+          retryAfterMs
+        });
+      }
       appendAuditLog({
         action: "account.verify",
         actor: "admin",
@@ -643,6 +821,15 @@ export async function verifyAccountConnection(accountId: string): Promise<{
       providerQuota: quota,
       needsReauth: false
     });
+    if (account.baseUrl) {
+      endpointResilience.ensureRecord({
+        baseUrl: account.baseUrl,
+        label: account.label,
+        provider,
+        apiKey
+      });
+      endpointResilience.recordSuccess(account.baseUrl, Date.now() - start, 200);
+    }
 
     appendAuditLog({
       action: "account.verify",
@@ -759,6 +946,30 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
           ];
 
     for (const candidate of attemptList) {
+      if (candidate.baseUrl && (target.provider === "custom" || target.provider === "ollama" || target.provider === "vllm" || target.provider === "lmstudio" || candidate.account?.authType === "custom_gpu")) {
+        endpointResilience.ensureRecord({
+          baseUrl: candidate.baseUrl,
+          label: candidate.account?.label || target.provider,
+          provider: target.provider,
+          apiKey: candidate.apiKey
+        });
+        const gate = endpointResilience.canAttempt(candidate.baseUrl);
+        if (!gate.allowed) {
+          failoverAttempts += 1;
+          trace.push({
+            provider: target.provider,
+            model: target.model,
+            accountId: candidate.account?.id,
+            accountLabel: candidate.account?.label || target.provider,
+            status: "error",
+            statusCode: 503,
+            detail: gate.reason || "Endpoint circuit open (cooling down)",
+            latencyMs: 0
+          });
+          continue;
+        }
+      }
+
       const attemptStart = Date.now();
       const res = await dispatchUpstreamCall({
         provider: target.provider,
@@ -768,12 +979,17 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
         messages: compressed.messages,
         temperature: req.temperature,
         maxTokens: req.maxTokens,
-        timeoutMs: target.timeoutMs || 45000
+        timeoutMs: target.timeoutMs || 45000,
+        tools: req.tools,
+        toolChoice: req.toolChoice
       });
 
       const attemptLatency = Date.now() - attemptStart;
 
-      if (res.ok && res.content) {
+      if (res.ok && (res.content || (res.toolCalls && res.toolCalls.length > 0))) {
+        if (candidate.baseUrl && (target.provider === "custom" || target.provider === "ollama" || target.provider === "vllm" || target.provider === "lmstudio" || candidate.account?.authType === "custom_gpu")) {
+          endpointResilience.recordSuccess(candidate.baseUrl, attemptLatency, res.status);
+        }
         const hasProviderTokens =
           typeof res.inputTokens === "number" && typeof res.outputTokens === "number";
         const tokenSource: "provider_reported" | "estimated" = hasProviderTokens
@@ -850,6 +1066,7 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
           comboId: matchedCombo?.id,
           content: res.content,
           reasoning: res.reasoning,
+          toolCalls: res.toolCalls,
           inputTokens,
           outputTokens,
           tokenSource,
@@ -864,12 +1081,22 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
       }
 
       failoverAttempts += 1;
+      if (candidate.baseUrl && (target.provider === "custom" || target.provider === "ollama" || target.provider === "vllm" || target.provider === "lmstudio" || candidate.account?.authType === "custom_gpu")) {
+        endpointResilience.recordFailure({
+          baseUrl: candidate.baseUrl,
+          statusCode: res.status,
+          error: res.error,
+          latencyMs: attemptLatency,
+          retryAfterMs: res.retryAfterMs
+        });
+      }
       recordAccountOutcome({
         accountId: candidate.account?.id,
         success: false,
         tokensUsed: 0,
         statusCode: res.status,
         errorMsg: res.error,
+        retryAfterMs: res.retryAfterMs,
         rateLimitQuota: res.rateLimitQuota
       });
 

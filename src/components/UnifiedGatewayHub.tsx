@@ -53,6 +53,9 @@ import {
 } from "../data/gatewayEcosystem";
 import { copyTextToClipboard } from "../core/utils/clipboard";
 import { getApiKeys } from "../lib/encryption";
+import GatewayAlertsMetricsTab from "./gateway/GatewayAlertsMetricsTab";
+import GatewayEcosystemTab from "./gateway/GatewayEcosystemTab";
+import GatewayPlatformTab from "./gateway/GatewayPlatformTab";
 
 interface UnifiedGatewayHubProps {
   customProviders?: CustomProvider[];
@@ -71,6 +74,9 @@ type AdminSection =
   | "quotas"
   | "analytics"
   | "health"
+  | "alerts-metrics"
+  | "ecosystem"
+  | "platform"
   | "integrations"
   | "audit-logs"
   | "security";
@@ -91,6 +97,9 @@ const ADMIN_SECTIONS: Array<{
   { id: "quotas", label: "Quota Dashboard", group: "Observability", icon: Gauge },
   { id: "analytics", label: "Usage Analytics", group: "Observability", icon: BarChart3 },
   { id: "health", label: "Health Monitoring", group: "Observability", icon: HeartPulse },
+  { id: "alerts-metrics", label: "Alerts & Simulator", group: "Observability", icon: AlertTriangle },
+  { id: "ecosystem", label: "Ecosystem Hub", group: "Gateway", icon: Globe },
+  { id: "platform", label: "Platform & Agents", group: "Governance", icon: Server },
   { id: "keys", label: "API Keys", group: "Governance", icon: Key },
   { id: "integrations", label: "Project Integrations", group: "Governance", icon: Code2 },
   { id: "audit-logs", label: "Audit Logs", group: "Governance", icon: FileText },
@@ -562,6 +571,25 @@ export default function UnifiedGatewayHub({
         v?.ok
           ? `Verified live connection (${v.latencyMs}ms, ${v.discoveredModels?.length || 0} models discovered).`
           : `Verification failed: ${v?.error || "Unknown upstream error"}`
+      );
+    } catch (err: any) {
+      flash("err", err.message);
+    } finally {
+      setVerifyingIds((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleFinishConnect = async (id: string) => {
+    setVerifyingIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      const res = await gwFetch(`/api/gateway/accounts/${id}/finish-connect`, { method: "POST" });
+      const data = await res.json();
+      if (data.state) setState(data.state);
+      flash(
+        data.ok ? "ok" : "err",
+        data.ok
+          ? `Finish-connect complete: ${data.discoveredModels?.length || 0} models discovered, ${data.registeredModels || 0} newly registered.`
+          : `Finish-connect failed: ${data.error || "Upstream check failed"}`
       );
     } catch (err: any) {
       flash("err", err.message);
@@ -1262,8 +1290,8 @@ export default function UnifiedGatewayHub({
           </div>
         </div>
 
-        {/* 14-Section Admin Navigation */}
-        <div className="p-2 bg-[#111116] border border-[#1f1f28] grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1">
+        {/* 16-Section Admin Navigation */}
+        <div className="p-2 bg-[#111116] border border-[#1f1f28] grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1">
           {ADMIN_SECTIONS.map((sec) => {
             const Icon = sec.icon;
             const active = activeSection === sec.id;
@@ -1322,6 +1350,26 @@ export default function UnifiedGatewayHub({
                     {lbl}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await gwFetch("/api/gateway/registry/seed-free", { method: "POST" });
+                      const data = await res.json();
+                      if (data?.success) {
+                        if (data.state) setState(data.state);
+                        flash("ok", `Re-enabled ${data.count} built-in free-tier providers.`);
+                      } else {
+                        flash("err", data?.error || "Could not seed free providers.");
+                      }
+                    } catch {
+                      flash("err", "Failed to reach gateway.");
+                    }
+                  }}
+                  className="px-2.5 py-1.5 text-[11px] font-mono border bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
+                >
+                  Seed Free Providers
+                </button>
               </div>
             </div>
 
@@ -1711,6 +1759,14 @@ export default function UnifiedGatewayHub({
                           </button>
                           <button
                             type="button"
+                            onClick={() => handleFinishConnect(acct.id)}
+                            disabled={Boolean(verifyingIds[acct.id])}
+                            className="px-2.5 py-1 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 text-[10px] font-mono cursor-pointer"
+                          >
+                            Finish Connect
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => {
                               setEditingAcctId(editingAcctId === acct.id ? null : acct.id);
                               setRotateSecretInput("");
@@ -2033,6 +2089,78 @@ export default function UnifiedGatewayHub({
                 </div>
               </div>
             )}
+
+            {/* Production Coding Agent Quick Connect (Claude Code, Cursor, Cline, OpenCode, Aider) */}
+            <div className="p-5 bg-[#111116] border border-[#23232c] space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-xs font-bold text-indigo-300 uppercase tracking-widest font-mono flex items-center gap-2">
+                  <Terminal className="w-4 h-4" /> Connect Coding Agents (Claude Code &amp; OpenAI-Compatible)
+                </h2>
+                <span className="text-[10px] font-mono text-emerald-400">
+                  Tool-Calling &amp; SSE Streaming Enabled
+                </span>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {(() => {
+                  const baseOrigin =
+                    typeof window !== "undefined" && window.location.origin
+                      ? window.location.origin
+                      : state?.canonicalBaseUrl || "http://localhost:3000";
+                  const keyToken = revealedPlainKey || "$ALO_API_KEY";
+                  const claudeCmd = [
+                    `export ANTHROPIC_BASE_URL="${baseOrigin}"`,
+                    `export ANTHROPIC_API_KEY="${keyToken}"`,
+                    `export ANTHROPIC_MODEL="alo/coding-free-cascade"`,
+                    `export ANTHROPIC_SMALL_FAST_MODEL="alo-fast"`,
+                    `claude`
+                  ].join("\n");
+                  const openaiCmd = [
+                    `export OPENAI_BASE_URL="${baseOrigin}/v1"`,
+                    `export OPENAI_API_KEY="${keyToken}"`,
+                    `export OPENAI_MODEL="alo/coding-free-cascade"`
+                  ].join("\n");
+                  return (
+                    <>
+                      <div className="p-3 bg-[#09090d] border border-[#1d1d26] space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-mono uppercase text-gray-300">Claude Code CLI</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopy("claude-code-cfg", claudeCmd)}
+                            className="px-2 py-1 bg-[#161622] border border-[#2a2a3a] text-[10px] font-mono text-indigo-200 cursor-pointer"
+                          >
+                            {copiedId === "claude-code-cfg" ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                        <pre className="text-[11px] font-mono text-gray-200 overflow-x-auto leading-relaxed">
+                          {claudeCmd}
+                        </pre>
+                      </div>
+                      <div className="p-3 bg-[#09090d] border border-[#1d1d26] space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-mono uppercase text-gray-300">
+                            Cursor / Cline / Roo Code / OpenCode / Aider
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopy("openai-agent-cfg", openaiCmd)}
+                            className="px-2 py-1 bg-[#161622] border border-[#2a2a3a] text-[10px] font-mono text-indigo-200 cursor-pointer"
+                          >
+                            {copiedId === "openai-agent-cfg" ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                        <pre className="text-[11px] font-mono text-gray-200 overflow-x-auto leading-relaxed">
+                          {openaiCmd}
+                        </pre>
+                        <div className="text-[10px] font-mono text-gray-500">
+                          Supports /v1/chat/completions, /v1/messages, /v1/messages/count_tokens, and /v1/models.
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
 
             <form onSubmit={handleCreateKey} className="p-5 bg-[#111116] border border-[#23232c] space-y-4">
               <h2 className="text-xs font-bold text-rose-400 uppercase tracking-widest font-mono">
@@ -2534,6 +2662,9 @@ export default function UnifiedGatewayHub({
                     <option value="round_robin">Round Robin Load Balance</option>
                     <option value="least_used">Least Used Account</option>
                     <option value="weighted">Weighted Distribution</option>
+                    <option value="least_recently_used">Least Recently Used (LRU)</option>
+                    <option value="lowest_utilization">Lowest Quota Utilization</option>
+                    <option value="health_based">Health-Based Score</option>
                   </select>
                 </div>
                 <div>
@@ -3339,6 +3470,33 @@ export default function UnifiedGatewayHub({
                   <button
                     type="button"
                     disabled={secBusy}
+                    onClick={async () => {
+                      try {
+                        const res = await gwFetch("/api/gateway/security/backup/export");
+                        const data = await res.json();
+                        if (!data?.success || !data.snapshot) {
+                          flash("err", data?.error || "Could not export snapshot.");
+                          return;
+                        }
+                        const blob = new Blob([JSON.stringify(data.snapshot, null, 2)], { type: "application/json" });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = url;
+                        a.download = `alo-gateway-snapshot-${new Date().toISOString().slice(0, 10)}.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                        flash("ok", `Exported redacted snapshot (${data.snapshot.checksumSha256.slice(0, 12)}).`);
+                      } catch {
+                        flash("err", "Snapshot export failed.");
+                      }
+                    }}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-mono font-bold cursor-pointer"
+                  >
+                    Export Snapshot
+                  </button>
+                  <button
+                    type="button"
+                    disabled={secBusy}
                     onClick={handleRotateMasterKey}
                     className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-mono font-bold cursor-pointer"
                   >
@@ -3465,6 +3623,25 @@ export default function UnifiedGatewayHub({
               </div>
             </div>
           </div>
+        )}
+
+        {/* 15. ALERTS, METRICS & ROTATION SIMULATOR */}
+        {activeSection === "alerts-metrics" && (
+          <GatewayAlertsMetricsTab
+            providers={state?.providers || []}
+            gwFetch={gwFetch}
+            onFlash={flash}
+          />
+        )}
+
+        {/* 16. CURATED 218-ITEM ECOSYSTEM RESOURCE HUB */}
+        {activeSection === "ecosystem" && (
+          <GatewayEcosystemTab gwFetch={gwFetch} onFlash={flash} />
+        )}
+
+        {/* 17. PLATFORM CONTROL PLANE & AGENTOS */}
+        {activeSection === "platform" && (
+          <GatewayPlatformTab gwFetch={gwFetch} onFlash={flash} />
         )}
       </div>
     </div>

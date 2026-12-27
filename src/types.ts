@@ -385,10 +385,16 @@ export interface CustomProvider {
   modelId: string;
   modelIds?: string[]; // One per line custom model IDs; leave empty for auto-discovery
   apiFormat?: CustomApiFormat;
-  contextWindow?: number; // Recommended >= 32768 for coding agents on T4 GPUs
+  contextWindow?: number; // Recommended >= 32768 for coding agents
   enableToolCalling?: boolean;
   enableWebServerTools?: boolean; // Mirrors ENABLE_WEB_SERVER_TOOLS=true proxy behavior
-  fallbackModels?: string[]; // Cloud fallback model IDs if GPU session times out
+  fallbackModels?: string[]; // Cloud fallback model IDs if endpoint rate-limits or times out
+  maxRetries?: number; // Retry count on 429/5xx before failing over
+  rateLimitBackoffSec?: number; // Base backoff seconds on HTTP 429 (honors Retry-After)
+  circuitBreakerThreshold?: number; // Consecutive failures before opening circuit
+  healthCheckIntervalSec?: number; // Active health probe interval in seconds
+  autoFallbackToCloud?: boolean; // Automatically route to fallbackModels/gateway when unhealthy
+  preferCpuCloudMode?: boolean; // Do not assume or require local GPU hardware
   isActive: boolean;
   fetchedModels?: string[];
 }
@@ -464,7 +470,10 @@ export type AccountRotationStrategy =
   | "round_robin"
   | "least_used"
   | "priority_failover"
-  | "weighted";
+  | "weighted"
+  | "least_recently_used"
+  | "lowest_utilization"
+  | "health_based";
 
 export type AccountHealthStatus =
   | "healthy"
@@ -563,6 +572,8 @@ export interface ProviderRegistryEntry {
   quotaExposure: "provider_reported" | "rate_limit_headers" | "unexposed";
   isBuiltIn?: boolean;
   isEnabled: boolean;
+  accessClass?: "FREE_NO_AUTH" | "FREE_API_KEY" | "LOCAL" | "PAID_API";
+  keysUrl?: string;
   sampleModels: string[];
 }
 
@@ -743,6 +754,98 @@ export interface GatewayStateSnapshot {
   }>;
 }
 
+export type AlertCategory =
+  | "gateway_downtime"
+  | "provider_failure"
+  | "error_rate"
+  | "latency"
+  | "rate_limit_abuse"
+  | "quota_exhaustion"
+  | "agent_failure"
+  | "job_failure"
+  | "storage_failure"
+  | "security_incident";
 
+export type AlertSeverity = "info" | "warning" | "critical";
 
+export interface AlertRuleRecord {
+  enabled: boolean;
+  threshold: number;
+  windowMinutes: number;
+  severity: AlertSeverity;
+}
 
+export interface AlertEventRecord {
+  id: string;
+  category: AlertCategory;
+  fingerprint: string;
+  severity: AlertSeverity;
+  title: string;
+  detail: string;
+  status: "firing" | "resolved";
+  openedAt: string;
+  lastSeenAt: string;
+  lastNotifiedAt: string;
+  resolvedAt?: string;
+  occurrences: number;
+}
+
+export interface AlertRunSummary {
+  evaluatedAt: string;
+  conditions: number;
+  opened: number;
+  reminded: number;
+  resolved: number;
+  deliveries: number;
+  failedDeliveries: number;
+  firing: number;
+}
+
+export interface GatewayMetricsSnapshot {
+  window: {
+    total: number;
+    newest: string | null;
+    oldest: string | null;
+  };
+  statusClasses: {
+    "2xx": number;
+    "4xx": number;
+    "5xx": number;
+    other: number;
+  };
+  errorRate: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+  tokens: {
+    input: number;
+    output: number;
+    saved: number;
+  };
+  signalsLastHour: Record<string, number>;
+  firingAlerts: number;
+}
+
+export interface RotationDecisionTrace {
+  accountId: string;
+  label: string;
+  provider: string;
+  priority: number;
+  weight: number;
+  utilizationPct: number;
+  consecutiveErrors: number;
+  eligible: boolean;
+  skipReason?: string;
+  score: number;
+}
+
+export interface RotationSimulationResult {
+  provider: string;
+  strategy: AccountRotationStrategy;
+  selected: {
+    id: string;
+    label: string;
+    provider: string;
+    keyPreview: string;
+  } | null;
+  trace: RotationDecisionTrace[];
+}

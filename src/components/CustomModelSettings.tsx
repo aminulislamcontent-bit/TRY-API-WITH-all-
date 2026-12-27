@@ -76,13 +76,48 @@ export default function CustomModelSettings({
     enableToolCalling: true,
     enableWebServerTools: false,
     fallbackModels: [],
+    maxRetries: 2,
+    rateLimitBackoffSec: 5,
+    circuitBreakerThreshold: 3,
+    autoFallbackToCloud: true,
+    preferCpuCloudMode: true,
     isActive: false,
     fetchedModels: []
   });
 
+  const [healthMap, setHealthMap] = useState<Record<string, { state: string; retryAfterMs?: number; ewmaLatencyMs?: number; lastError?: string }>>({});
+  const [isProbingHealth, setIsProbingHealth] = useState(false);
+
+  const refreshHealth = async () => {
+    try {
+      const res = await fetch("/api/custom-endpoints/health");
+      if (!res.ok) return;
+      const data = await res.json();
+      const map: Record<string, { state: string; retryAfterMs?: number; ewmaLatencyMs?: number; lastError?: string }> = {};
+      if (Array.isArray(data.endpoints)) {
+        data.endpoints.forEach((e: any) => {
+          if (e.baseUrl) map[e.baseUrl.replace(/\/+$/, "").toLowerCase()] = e;
+          if (e.key) map[e.key.toLowerCase()] = e;
+        });
+      }
+      setHealthMap(map);
+    } catch {}
+  };
+
+  const probeAllHealth = async () => {
+    setIsProbingHealth(true);
+    try {
+      await fetch("/api/custom-endpoints/health/probe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+      await refreshHealth();
+    } finally {
+      setIsProbingHealth(false);
+    }
+  };
+
   useEffect(() => {
     if (isOpen) {
       setLocalProviders(providers);
+      refreshHealth();
     }
   }, [isOpen, providers]);
 
@@ -125,6 +160,11 @@ export default function CustomModelSettings({
       enableToolCalling: true,
       enableWebServerTools: false,
       fallbackModels: [],
+      maxRetries: 2,
+      rateLimitBackoffSec: 5,
+      circuitBreakerThreshold: 3,
+      autoFallbackToCloud: true,
+      preferCpuCloudMode: true,
       isActive: true,
       fetchedModels: []
     });
@@ -148,7 +188,12 @@ export default function CustomModelSettings({
       contextWindow: target.contextWindow ?? 32768,
       enableToolCalling: target.enableToolCalling ?? true,
       enableWebServerTools: target.enableWebServerTools ?? false,
-      fallbackModels: target.fallbackModels || []
+      fallbackModels: target.fallbackModels || [],
+      maxRetries: target.maxRetries ?? 2,
+      rateLimitBackoffSec: target.rateLimitBackoffSec ?? 5,
+      circuitBreakerThreshold: target.circuitBreakerThreshold ?? 3,
+      autoFallbackToCloud: target.autoFallbackToCloud ?? true,
+      preferCpuCloudMode: target.preferCpuCloudMode ?? true
     });
   };
 
@@ -284,7 +329,12 @@ export default function CustomModelSettings({
       modelId: primaryModelId,
       modelIds: parsedModelIds,
       fallbackModels: parsedFallbacks,
-      contextWindow: Number(form.contextWindow) || 32768
+      contextWindow: Number(form.contextWindow) || 32768,
+      maxRetries: Math.min(4, Math.max(0, Number(form.maxRetries ?? 2))),
+      rateLimitBackoffSec: Math.min(60, Math.max(1, Number(form.rateLimitBackoffSec ?? 5))),
+      circuitBreakerThreshold: Math.min(10, Math.max(1, Number(form.circuitBreakerThreshold ?? 3))),
+      autoFallbackToCloud: form.autoFallbackToCloud ?? true,
+      preferCpuCloudMode: form.preferCpuCloudMode ?? true
     };
 
     let newList = [...localProviders];
@@ -369,9 +419,9 @@ export default function CustomModelSettings({
                   <div className="p-4 bg-white/5 rounded-full w-fit mx-auto mb-4">
                     <Plus className="w-8 h-8 text-gray-400" />
                   </div>
-                  <h3 className="text-white font-semibold">Plug Any Free or Cloud GPU Server</h3>
+                  <h3 className="text-white font-semibold">Plug Any Remote, Cloud, or Self-Hosted Endpoint</h3>
                   <p className="text-xs sm:text-sm text-gray-400 mt-1.5 max-w-md mx-auto leading-relaxed">
-                    Connect RunPod, Google Colab (T4), vLLM, or tunneled Ollama servers using an OpenAI-compatible, Ollama native, or Anthropic-compatible endpoint with cloud fallbacks.
+                    No local GPU is required. Works seamlessly with CPU/cloud APIs, or optional remote vLLM, RunPod, Colab, and tunneled Ollama servers with active health checks, rate-limit backoff, and automatic cloud fallbacks.
                   </p>
                   <button
                     onClick={handleAdd}
@@ -383,16 +433,26 @@ export default function CustomModelSettings({
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider">
-                      Configured GPU & Custom Endpoints
+                      Configured Custom Endpoints (No GPU Required)
                     </h3>
-                    <button
-                      onClick={handleAdd}
-                      className="text-xs px-3 py-1.5 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 rounded-lg font-semibold flex items-center gap-1.5 transition"
-                    >
-                      <Plus className="w-3.5 h-3.5" /> Add Provider
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={probeAllHealth}
+                        disabled={isProbingHealth}
+                        className="text-xs px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 rounded-lg font-semibold transition disabled:opacity-50"
+                      >
+                        {isProbingHealth ? "Probing..." : "Check Health"}
+                      </button>
+                      <button
+                        onClick={handleAdd}
+                        className="text-xs px-3 py-1.5 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 rounded-lg font-semibold flex items-center gap-1.5 transition"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Add Provider
+                      </button>
+                    </div>
                   </div>
                   <div className="grid gap-3">
                     {localProviders.map((provider, idx) => (
@@ -431,6 +491,22 @@ export default function CustomModelSettings({
                                     WEB PROXY ON
                                   </span>
                                 )}
+                                {(() => {
+                                  const norm = provider.baseUrl.replace(/\/+$/, "").toLowerCase();
+                                  const h = healthMap[norm];
+                                  if (!h) return null;
+                                  const cls =
+                                    h.state === "healthy"
+                                      ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+                                      : h.state === "open"
+                                      ? "bg-red-500/10 text-red-300 border-red-500/30"
+                                      : "bg-amber-500/10 text-amber-300 border-amber-500/30";
+                                  return (
+                                    <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded border uppercase ${cls}`}>
+                                      {h.state}{h.ewmaLatencyMs ? ` • ${h.ewmaLatencyMs}ms` : ""}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                               <p className="text-[11px] text-gray-400 font-mono mt-1 truncate max-w-[260px] sm:max-w-md">
                                 {provider.modelId || "Auto-discovery"} • ctx {((provider.contextWindow || 32768) / 1024).toFixed(0)}K
@@ -804,6 +880,62 @@ export default function CustomModelSettings({
                   </div>
                 </div>
 
+                {/* Resilient Backoff & Circuit Breaker Rules */}
+                <div className="p-3.5 rounded-xl bg-[#15151c] border border-[#252530] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-gray-200 uppercase">
+                      Resilience, Rate-Limit Backoff & Active Health
+                    </span>
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-zinc-800 text-emerald-300 border border-zinc-700">
+                      CPU/Cloud First
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="space-y-1 text-[10px] text-gray-400">
+                      <span className="block font-mono uppercase">Max Retries</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={4}
+                        value={form.maxRetries ?? 2}
+                        onChange={(e) => setForm({ ...form, maxRetries: Number(e.target.value) })}
+                        className="w-full bg-[#0e0e13] border border-[#2b2b36] rounded px-2 py-1.5 text-xs text-white font-mono"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[10px] text-gray-400">
+                      <span className="block font-mono uppercase">429 Backoff (s)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={60}
+                        value={form.rateLimitBackoffSec ?? 5}
+                        onChange={(e) => setForm({ ...form, rateLimitBackoffSec: Number(e.target.value) })}
+                        className="w-full bg-[#0e0e13] border border-[#2b2b36] rounded px-2 py-1.5 text-xs text-white font-mono"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[10px] text-gray-400">
+                      <span className="block font-mono uppercase">Fail Threshold</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={form.circuitBreakerThreshold ?? 3}
+                        onChange={(e) => setForm({ ...form, circuitBreakerThreshold: Number(e.target.value) })}
+                        className="w-full bg-[#0e0e13] border border-[#2b2b36] rounded px-2 py-1.5 text-xs text-white font-mono"
+                      />
+                    </label>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.autoFallbackToCloud ?? true}
+                      onChange={(e) => setForm({ ...form, autoFallbackToCloud: e.target.checked })}
+                      className="w-3.5 h-3.5 rounded border-gray-700 bg-gray-800 text-indigo-500"
+                    />
+                    Auto-fallback to cloud models on 429, timeout, or open circuit
+                  </label>
+                </div>
+
                 {/* Activate as Default */}
                 <div className="flex items-center gap-3 p-3.5 bg-rose-500/5 rounded-xl border border-rose-500/15">
                   <input
@@ -814,7 +946,7 @@ export default function CustomModelSettings({
                     className="w-4 h-4 rounded border-gray-700 bg-gray-800 text-rose-600 focus:ring-rose-500"
                   />
                   <label htmlFor="isActiveCustom" className="text-xs sm:text-sm text-gray-200 font-medium cursor-pointer">
-                    Set this GPU provider as Active (Apply to Chat immediately)
+                    Set this custom provider as Active (Apply to Chat immediately)
                   </label>
                 </div>
               </div>
@@ -824,7 +956,7 @@ export default function CustomModelSettings({
                 className="w-full py-3 bg-white text-black hover:bg-gray-200 rounded-lg font-bold transition flex items-center justify-center gap-2 shadow-xl shadow-white/5"
               >
                 <Save className="w-4 h-4" />
-                Save & Apply GPU Config
+                Save & Apply Endpoint Config
               </button>
             </div>
           )}

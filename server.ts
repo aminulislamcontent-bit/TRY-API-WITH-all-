@@ -11,8 +11,37 @@ import ExcelJS from "exceljs";
 import PDFDocument from "pdfkit";
 import * as archiver from "archiver";
 import JSZip from "jszip";
+import crypto from "crypto";
 import { createUnifiedGatewayV1Router, createGatewayControlRouter } from "./src/core/gateway/gatewayRouter";
-import { redactSecretsInText } from "./src/core/gateway/gatewayStore";
+import { redactSecretsInText } from "./src/core/security/redact";
+import { buildCsp } from "./src/core/security/csp";
+import { asyncRoute } from "./src/core/utils/asyncRoute";
+import { createGracefulShutdown, installProcessGuards } from "./src/core/utils/processLifecycle";
+import {
+  extractAdminToken,
+  registerSessionValidator,
+  requireAdminOrSession,
+  verifyAdminToken
+} from "./src/core/security/auth";
+import {
+  describeVaultError,
+  isValidProviderId,
+  listVaultCredentials,
+  removeVaultKey,
+  saveVaultKey
+} from "./src/core/security/credentialVault";
+import { outboundFetch } from "./src/core/security/outboundTransport";
+import { providerAllowsPrivate } from "./src/core/security/securityPolicy";
+import { vectorMemoryEngine } from "./src/core/memory/vectorMemoryEngine";
+import {
+  computeBackoffMs,
+  endpointResilience,
+  isRetryableStatus,
+  parseRetryAfterMs
+} from "./src/core/gateway/endpointResilience";
+import { executeGatewayChat } from "./src/core/gateway/gatewayEngine";
+
+(globalThis as Record<string, unknown>).__aloOutboundFetch = outboundFetch;
 
 const upload = multer({ dest: 'tmp/uploads/' });
 // Persistent Memory Store Path
@@ -201,7 +230,7 @@ app.use((req, res, next) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self' 'unsafe-inline' 'unsafe-eval' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'self' 'unsafe-inline' https:; font-src 'self' https: data:; worker-src 'self' blob: data: https:; img-src 'self' data: https: blob:; connect-src 'self' http: https: ws: wss:; media-src 'self' https: blob: data:;"
+    buildCsp(process.env.NODE_ENV === "production" ? "production" : "development")
   );
   next();
 });
@@ -250,6 +279,141 @@ app.use((req, res, next) => {
 // Increase request size limits to avoid memory crashes on large files
 app.use(express.json({ limit: "5mb" }));
 app.use(express.urlencoded({ limit: "5mb", extended: true }));
+
+// Signed HttpOnly session cookie auth + server-side encrypted credential vault (from alo-ai)
+const SESSION_COOKIE = "alo_admin_session";
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+function hasConfiguredAdminToken(): boolean {
+  const configured = process.env.ALO_ADMIN_TOKEN?.trim();
+  return Boolean(configured && configured.length >= 16);
+}
+
+function sessionSigningKey(): Buffer {
+  const secret = process.env.ALO_ADMIN_TOKEN?.trim();
+  if (!secret || secret.length < 16) return Buffer.alloc(0);
+  return crypto.createHash("sha256").update(`alo-session:${secret}`).digest();
+}
+
+function createSessionToken(): string {
+  const key = sessionSigningKey();
+  if (!key.length) return "";
+  const payload = JSON.stringify({ exp: Date.now() + SESSION_TTL_MS });
+  const body = Buffer.from(payload).toString("base64url");
+  const sig = crypto.createHmac("sha256", key).update(body).digest("base64url");
+  return `${body}.${sig}`;
+}
+
+function verifySessionToken(token: string): boolean {
+  const key = sessionSigningKey();
+  if (!key.length || !token || !token.includes(".")) return false;
+  const [body, sig] = token.split(".");
+  const expected = crypto.createHmac("sha256", key).update(body).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf-8"));
+    return typeof parsed.exp === "number" && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function hasValidSession(req: express.Request): boolean {
+  const raw = req.headers.cookie || "";
+  const match = raw.split(";").map((c) => c.trim()).find((c) => c.startsWith(`${SESSION_COOKIE}=`));
+  if (!match) return false;
+  return verifySessionToken(decodeURIComponent(match.slice(SESSION_COOKIE.length + 1)));
+}
+
+registerSessionValidator(hasValidSession);
+
+const guardVaultOrPreview = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (!hasConfiguredAdminToken() && process.env.NODE_ENV !== "production") {
+    return next();
+  }
+  return requireAdminOrSession(req, res, next);
+};
+
+app.post("/api/session", (req, res) => {
+  const presented = String(req.body?.adminToken || "").trim() || String(req.headers["x-alo-admin-token"] || "").trim();
+  if (!verifyAdminToken(presented)) {
+    return res.status(401).json({ success: false, error: "Invalid admin token." });
+  }
+  const token = createSessionToken();
+  if (!token) {
+    return res.status(503).json({ success: false, error: "Admin token not configured." });
+  }
+  res.setHeader(
+    "Set-Cookie",
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}${process.env.NODE_ENV === "production" ? "; Secure" : ""}`
+  );
+  return res.json({ success: true, expiresInSec: SESSION_TTL_MS / 1000 });
+});
+
+app.get("/api/session", (req, res) => {
+  const authRequired = hasConfiguredAdminToken() || process.env.NODE_ENV === "production";
+  const authenticated = !authRequired || hasValidSession(req) || verifyAdminToken(extractAdminToken(req));
+  return res.json({ success: true, authenticated, authRequired });
+});
+
+app.delete("/api/session", (_req, res) => {
+  res.setHeader("Set-Cookie", `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
+  return res.json({ success: true });
+});
+
+// Server-side encrypted provider credential vault (returns masked metadata only)
+app.get("/api/credentials", guardVaultOrPreview, (_req, res) => {
+  try {
+    const credentials = listVaultCredentials();
+    return res.json({
+      success: true,
+      providers: credentials.map((c) => c.providerId),
+      credentials
+    });
+  } catch (err: any) {
+    console.error("[credentials] read failed:", redactSecretsInText(String(err?.message || err)));
+    return res.status(500).json({ success: false, error: "Could not read the credential vault." });
+  }
+});
+
+app.post("/api/credentials", guardVaultOrPreview, asyncRoute(async (req, res) => {
+  const providerId = String(req.body?.providerId || "").trim().toLowerCase();
+  const rawKey = String(req.body?.key || "").trim();
+  if (!isValidProviderId(providerId)) {
+    return res.status(400).json({ success: false, error: "Invalid provider id." });
+  }
+  if (!rawKey) {
+    return res.status(400).json({ success: false, error: "API key cannot be empty." });
+  }
+  if (rawKey.length > 4096) {
+    return res.status(413).json({ success: false, error: "API key is too long." });
+  }
+  try {
+    await saveVaultKey(providerId, rawKey);
+    const credentials = listVaultCredentials();
+    return res.json({ success: true, providers: credentials.map((c) => c.providerId), credentials });
+  } catch (err: any) {
+    console.error("[credentials] write failed:", describeVaultError(err));
+    return res.status(500).json({ success: false, error: "Could not store the credential." });
+  }
+}));
+
+app.delete("/api/credentials/:providerId", guardVaultOrPreview, asyncRoute(async (req, res) => {
+  const providerId = String(req.params.providerId || "").trim().toLowerCase();
+  if (!isValidProviderId(providerId)) {
+    return res.status(400).json({ success: false, error: "Invalid provider id." });
+  }
+  try {
+    const removed = await removeVaultKey(providerId);
+    const credentials = listVaultCredentials();
+    return res.json({ success: true, removed, providers: credentials.map((c) => c.providerId), credentials });
+  } catch (err: any) {
+    console.error("[credentials] delete failed:", describeVaultError(err));
+    return res.status(500).json({ success: false, error: "Could not remove the credential." });
+  }
+}));
 
 // Download and view file endpoints
 app.get("/api/files/list", (req, res) => {
@@ -737,17 +901,38 @@ app.get("/api/memory", (req, res) => {
 });
 
 app.post("/api/memory", (req, res) => {
-  const { text } = req.body;
+  const { text, category } = req.body;
   if (!text || typeof text !== "string") {
-    return res.status(400).json({ success: false, error: "Metin (text) parametresi gereklidir." });
+    return res.status(400).json({ success: false, error: "The 'text' parameter is required." });
+  }
+  const cleanText = text.trim();
+  if (!cleanText) {
+    return res.status(400).json({ success: false, error: "Memory text cannot be empty." });
   }
   const currentMemory = getMemory();
   if (!currentMemory.facts) currentMemory.facts = [];
-  
-  const newItem = { text: text.trim(), timestamp: new Date().toISOString() };
+
+  const dup = vectorMemoryEngine.isDuplicateFact(cleanText, currentMemory.facts);
+  if (dup.duplicate) {
+    return res.json({
+      success: true,
+      deduplicated: true,
+      similarity: dup.similarity,
+      matchedText: dup.matchedText,
+      memory: currentMemory,
+      vectorStats: vectorMemoryEngine.getStats()
+    });
+  }
+
+  const newItem = {
+    text: cleanText,
+    category: typeof category === "string" ? category : "fact",
+    timestamp: new Date().toISOString()
+  };
   currentMemory.facts.push(newItem);
   saveMemory(currentMemory);
-  res.json({ success: true, item: newItem, memory: currentMemory });
+  vectorMemoryEngine.getOrComputeEmbedding(cleanText);
+  res.json({ success: true, item: newItem, memory: currentMemory, vectorStats: vectorMemoryEngine.getStats() });
 });
 
 app.post("/api/memory/remove", (req, res) => {
@@ -757,12 +942,13 @@ app.post("/api/memory/remove", (req, res) => {
   }
   const currentMemory = getMemory();
   if (!currentMemory.facts) currentMemory.facts = [];
-  
+
   const originalLength = currentMemory.facts.length;
   currentMemory.facts = currentMemory.facts.filter((f: any) => f.text !== text);
-  
+
   if (currentMemory.facts.length !== originalLength) {
     saveMemory(currentMemory);
+    vectorMemoryEngine.removeFromCache(text);
     res.json({ success: true, message: "Memory entry deleted.", memory: currentMemory });
   } else {
     res.status(404).json({ success: false, error: "Memory entry not found." });
@@ -771,7 +957,45 @@ app.post("/api/memory/remove", (req, res) => {
 
 app.delete("/api/memory", (req, res) => {
   saveMemory({ preferences: [], facts: [], summaries: [] });
+  vectorMemoryEngine.clearCache();
   res.json({ success: true, message: "Memory cleared." });
+});
+
+// CPU-first cached vector memory search, config, and latency telemetry
+app.get("/api/memory/search", (req, res) => {
+  const q = typeof req.query.q === "string" ? req.query.q : "";
+  const topK = req.query.topK ? Number(req.query.topK) : undefined;
+  const minScore = req.query.minScore ? Number(req.query.minScore) : undefined;
+  const currentMemory = getMemory();
+  const facts = Array.isArray(currentMemory.facts) ? currentMemory.facts : [];
+  const result = vectorMemoryEngine.search(q, facts, {
+    topK: Number.isFinite(topK) ? topK : undefined,
+    minScore: Number.isFinite(minScore) ? minScore : undefined
+  });
+  return res.json({ success: true, ...result, stats: vectorMemoryEngine.getStats() });
+});
+
+app.get("/api/memory/stats", (_req, res) => {
+  const currentMemory = getMemory();
+  const facts = Array.isArray(currentMemory.facts) ? currentMemory.facts : [];
+  return res.json({
+    success: true,
+    factCount: facts.length,
+    ...vectorMemoryEngine.getStats()
+  });
+});
+
+app.post("/api/memory/config", (req, res) => {
+  const updated = vectorMemoryEngine.updateConfig(req.body || {});
+  return res.json({ success: true, config: updated, stats: vectorMemoryEngine.getStats() });
+});
+
+app.post("/api/memory/cache/clear", (_req, res) => {
+  const cleared = vectorMemoryEngine.clearCache();
+  const currentMemory = getMemory();
+  const facts = Array.isArray(currentMemory.facts) ? currentMemory.facts : [];
+  const warmed = vectorMemoryEngine.warmFactsCache(facts);
+  return res.json({ success: true, ...cleared, rewarmedFacts: warmed, stats: vectorMemoryEngine.getStats() });
 });
 
 app.post("/api/memory/extract", async (req, res) => {
@@ -789,20 +1013,32 @@ app.post("/api/memory/extract", async (req, res) => {
   let addedAny = false;
   const newlyExtracted: any[] = [];
 
-  // 1. SMART RULE-BASED EXTRACTION (Always active, runs on every call)
+  // 1. SMART RULE-BASED EXTRACTION + VECTOR DEDUPLICATION (CPU-first, zero GPU)
+  const extractStart = performance.now();
+  const dedupThreshold =
+    typeof req.body.dedupThreshold === "number" ? req.body.dedupThreshold : undefined;
+  const noveltyThreshold =
+    typeof req.body.noveltyThreshold === "number" ? req.body.noveltyThreshold : undefined;
   const lastUserMessage = messages.filter(m => m.role === "user").pop()?.content || "";
+
+  const tryPushFact = (factText: string, category = "fact") => {
+    const clean = factText.trim();
+    if (!clean) return false;
+    const dup = vectorMemoryEngine.isDuplicateFact(clean, currentMemory.facts, dedupThreshold);
+    if (dup.duplicate) return false;
+    const item = { text: clean, category, timestamp };
+    currentMemory.facts.push(item);
+    newlyExtracted.push(item);
+    vectorMemoryEngine.getOrComputeEmbedding(clean);
+    addedAny = true;
+    return true;
+  };
 
   const nameMatch = lastUserMessage.match(/(?:my name is|i am|call me|adım|ismim|benim adım)\s+([A-ZÇŞĞÜÖİa-zçşğüöı]+)/i);
   if (nameMatch && nameMatch[1]) {
     const name = nameMatch[1].trim();
     if (name.length > 1 && !["what", "who", "nedir", "kim"].includes(name.toLowerCase())) {
-      const factText = `User's name is ${name}.`;
-      if (!currentMemory.facts.some((f: any) => f.text.toLowerCase().includes(name.toLowerCase()))) {
-        const item = { text: factText, timestamp };
-        currentMemory.facts.push(item);
-        newlyExtracted.push(item);
-        addedAny = true;
-      }
+      tryPushFact(`User's name is ${name}.`, "fact");
     }
   }
 
@@ -812,25 +1048,13 @@ app.post("/api/memory/extract", async (req, res) => {
     const escapedTech = tech.replace(".", "\\.");
     const techRegex = new RegExp(`\\b${escapedTech}\\b`, "i");
     if (techRegex.test(lastUserMessage)) {
-      const factText = `User works with or is interested in ${tech}.`;
-      if (!currentMemory.facts.some((f: any) => f.text.toLowerCase().includes(tech.toLowerCase()))) {
-        const item = { text: factText, timestamp };
-        currentMemory.facts.push(item);
-        newlyExtracted.push(item);
-        addedAny = true;
-      }
+      tryPushFact(`User works with or is interested in ${tech}.`, "project");
     }
   }
 
   // Theme / preference detection
   if (lastUserMessage.toLowerCase().includes("dark mode") || lastUserMessage.toLowerCase().includes("koyu tema") || lastUserMessage.toLowerCase().includes("night mode")) {
-    const factText = `User prefers dark mode UI styling.`;
-    if (!currentMemory.facts.some((f: any) => f.text.toLowerCase().includes("dark mode"))) {
-      const item = { text: factText, timestamp };
-      currentMemory.facts.push(item);
-      newlyExtracted.push(item);
-      addedAny = true;
-    }
+    tryPushFact(`User prefers dark mode UI styling.`, "preference");
   }
 
   // Save rules-based facts first
@@ -838,10 +1062,17 @@ app.post("/api/memory/extract", async (req, res) => {
     saveMemory(currentMemory);
   }
 
-  // 2. AI-BASED DEEP FACT EXTRACTION
+  // Novelty gate: skip costly LLM extraction when message similarity is already high
+  const novelty = vectorMemoryEngine.evaluateExtractionNovelty(
+    lastUserMessage,
+    currentMemory.facts,
+    noveltyThreshold
+  );
+
+  // 2. AI-BASED DEEP FACT EXTRACTION (gated by novelty threshold)
   try {
     const key = req.body.apiKey || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY;
-    if (key) {
+    if (key && novelty.shouldExtract) {
       const conversationHistory = messages.slice(-10).map((m: any) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join("\n");
       const prompt = `Analyze the conversation history below and extract long-term, persistent facts about the user (real name, city, profession, programming languages/technologies used, preferred UI/design styles, personal interests, etc.) in English.
 
@@ -924,19 +1155,8 @@ ${conversationHistory}`;
         let aiAdded = false;
         for (const fact of extractedFacts) {
           if (typeof fact !== "string" || !fact.trim()) continue;
-          
-          const isDuplicate = currentMemory.facts.some((existing: any) => 
-            existing.text.toLowerCase().replace(/[^a-z0-9]/g, "") === fact.toLowerCase().replace(/[^a-z0-9]/g, "") ||
-            existing.text.toLowerCase().includes(fact.toLowerCase()) ||
-            fact.toLowerCase().includes(existing.text.toLowerCase())
-          );
-
-          if (!isDuplicate) {
-            const item = { text: fact.trim(), timestamp };
-            currentMemory.facts.push(item);
-            newlyExtracted.push(item);
-            aiAdded = true;
-          }
+          const added = tryPushFact(fact.trim(), "fact");
+          if (added) aiAdded = true;
         }
 
         if (aiAdded) {
@@ -945,10 +1165,17 @@ ${conversationHistory}`;
       }
     }
   } catch (error: any) {
-    console.error("[memory-extract] Gemini extraction failed, fallback on rules was used:", error);
+    console.error("[memory-extract] AI extraction failed, rule + vector fallback used:", error);
   }
 
-  return res.json({ success: true, extracted: newlyExtracted, memory: currentMemory });
+  return res.json({
+    success: true,
+    extracted: newlyExtracted,
+    novelty,
+    latencyMs: Number((performance.now() - extractStart).toFixed(3)),
+    vectorStats: vectorMemoryEngine.getStats(),
+    memory: currentMemory
+  });
 });
 
 app.post("/api/tool/run", async (req, res) => {
@@ -1620,11 +1847,19 @@ app.post("/api/chat", async (req, res) => {
     modeSystemInstruction += "\n[EFFORT LEVEL: MAX - Critical logical accuracy needed. Perform deep step-by-step analytical reasoning first. Provide an exhaustive, secure, production-ready explanation/codebase with zero placeholders.]";
   }
 
-  // Inject Memory into System Instruction
+  // Inject top-K relevant memories using cached CPU vector search (slashes prompt size & latency)
   const memory = getMemory();
-  const memoryContext = memory.facts.length > 0 
-    ? `\n\n[LONG-TERM MEMORY - FACTS FROM PREVIOUS SESSIONS]:\n${memory.facts.map((f: any) => `- ${f.text}`).join("\n")}`
-    : "";
+  const activeQueryText =
+    messages?.[messages?.length - 1]?.content || "";
+  const allFacts = Array.isArray(memory.facts) ? memory.facts : [];
+  const relevantMemories =
+    allFacts.length > 0 && activeQueryText
+      ? vectorMemoryEngine.search(activeQueryText, allFacts).results
+      : allFacts.slice(-6).map((f: any) => ({ text: f.text, score: 1 }));
+  const memoryContext =
+    relevantMemories.length > 0
+      ? `\n\n[LONG-TERM MEMORY - RELEVANT FACTS]:\n${relevantMemories.map((f: any) => `- ${f.text}`).join("\n")}`
+      : "";
   
   const UNRESTRICTED_MODE_INSTRUCTION = `
 \n[DIRECT EXECUTION GUIDELINES]
@@ -3793,24 +4028,30 @@ app.get("/api/free-tier/models", async (_req, res) => {
         });
       });
 
-    const detectGpu = (): Promise<{ available: boolean; name?: string; vramGb?: number }> =>
-      new Promise((resolve) => {
+    // CPU / cloud-first default: never probe local GPU hardware unless explicitly opted in.
+    const enableGpuProbe = process.env.ENABLE_LOCAL_GPU_PROBE === "true";
+    const detectGpu = (): Promise<{ available: boolean; probed: boolean; name?: string; vramGb?: number; mode: string }> => {
+      if (!enableGpuProbe) {
+        return Promise.resolve({ available: false, probed: false, mode: "cpu_cloud_first" });
+      }
+      return new Promise((resolve) => {
         execFile(
           "nvidia-smi",
           ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
           { timeout: 1500 },
           (err, stdout) => {
             if (err || !stdout?.trim()) {
-              resolve({ available: false });
+              resolve({ available: false, probed: true, mode: "cpu_cloud_first" });
               return;
             }
             const firstLine = stdout.trim().split("\n")[0];
             const [name, memMb] = firstLine.split(",").map((s) => s.trim());
             const vramGb = memMb ? Math.round((Number(memMb) / 1024) * 10) / 10 : undefined;
-            resolve({ available: true, name: name || "NVIDIA GPU", vramGb });
+            resolve({ available: true, probed: true, name: name || "NVIDIA GPU", vramGb, mode: "gpu_enabled" });
           }
         );
       });
+    };
 
     const [ollamaInstalled, vllmInstalled, dockerInstalled, gpuInfo] = await Promise.all([
       checkBin("ollama"),
@@ -3920,73 +4161,80 @@ app.get("/api/free-tier/models", async (_req, res) => {
   }
 });
 
+// Active health monitoring endpoints for custom remote/local inference endpoints
+app.get("/api/custom-endpoints/health", (_req, res) => {
+  return res.json({
+    success: true,
+    gpuMode: process.env.ENABLE_LOCAL_GPU_PROBE === "true" ? "gpu_opt_in" : "cpu_cloud_first",
+    ...endpointResilience.getSummary()
+  });
+});
+
+app.post("/api/custom-endpoints/health/probe", async (req, res) => {
+  const { baseUrl, url, apiKey, apiFormat = "openai-compatible", label, timeoutMs } = req.body || {};
+  const target = typeof baseUrl === "string" ? baseUrl : typeof url === "string" ? url : "";
+  if (target) {
+    const probe = await endpointResilience.probeEndpoint({
+      baseUrl: target,
+      apiKey: typeof apiKey === "string" ? apiKey : undefined,
+      apiFormat,
+      provider: "custom",
+      label: typeof label === "string" ? label : undefined,
+      timeoutMs: typeof timeoutMs === "number" ? timeoutMs : 6000
+    });
+    return res.json({ success: probe.ok, probe, ...endpointResilience.getSummary() });
+  }
+  const probes = await endpointResilience.probeAllRegistered();
+  return res.json({ success: true, probes, ...endpointResilience.getSummary() });
+});
+
+app.post("/api/custom-endpoints/health/reset", (req, res) => {
+  const { baseUrl, key } = req.body || {};
+  const target = typeof baseUrl === "string" ? baseUrl : typeof key === "string" ? key : "";
+  if (!target) {
+    return res.status(400).json({ success: false, error: "baseUrl or key is required." });
+  }
+  const ok = endpointResilience.resetEndpoint(target);
+  return res.json({ success: ok, ...endpointResilience.getSummary() });
+});
+
 app.post("/api/proxy-test", async (req, res) => {
-  const { url, apiKey, apiFormat = "openai-compatible" } = req.body;
+  const { url, apiKey, apiFormat = "openai-compatible", label } = req.body;
   if (!url || typeof url !== "string") {
     return res.json({ success: false, error: "Server URL is required.", models: [] });
   }
 
-  const cleanUrl = url.trim().replace(/\/+$/, "");
-  let targetUrl = cleanUrl;
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const probe = await endpointResilience.probeEndpoint({
+    baseUrl: url.trim(),
+    apiKey: typeof apiKey === "string" ? apiKey : undefined,
+    apiFormat,
+    provider: "custom",
+    label: typeof label === "string" ? label : undefined,
+    timeoutMs: 12000
+  });
 
-  if (apiFormat === "ollama-native") {
-    const rootUrl = cleanUrl.replace(/\/(v1|api)(\/.*)?$/, "");
-    targetUrl = `${rootUrl}/api/tags`;
-    if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-  } else if (apiFormat === "anthropic-compatible") {
-    targetUrl = cleanUrl.endsWith("/models") ? cleanUrl : cleanUrl.endsWith("/v1") ? `${cleanUrl}/models` : `${cleanUrl}/v1/models`;
-    if (apiKey) headers["x-api-key"] = apiKey;
-    headers["anthropic-version"] = "2023-06-01";
-  } else {
-    // openai-compatible
-    let base = cleanUrl.replace(/\/chat\/completions$/, "").replace(/\/completions$/, "");
-    if (!base.endsWith("/models")) {
-      targetUrl = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
-    } else {
-      targetUrl = base;
+  if (!probe.ok) {
+    let errorMessage = probe.error || "Endpoint probe failed.";
+    if (errorMessage.includes("ECONNREFUSED") && (url.includes("127.0.0.1") || url.includes("localhost"))) {
+      errorMessage = `CONNECTION REFUSED: Cloud proxy cannot reach localhost. Expose your endpoint with an HTTPS tunnel (Cloudflare Tunnel / ngrok) or use a remote cloud API — no local GPU is required.`;
     }
-    if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-  }
-
-  try {
-    const r = await fetch(targetUrl, {
-      headers,
-      signal: AbortSignal.timeout(15000)
+    return res.json({
+      success: false,
+      error: errorMessage,
+      state: probe.state,
+      retryAfterMs: probe.retryAfterMs,
+      latencyMs: probe.latencyMs,
+      models: []
     });
-    
-    if (!r.ok) {
-      const errorBody = await r.text();
-      return res.json({ 
-        success: false, 
-        error: `HTTP ${r.status} from ${targetUrl}: ${errorBody.substring(0, 150)}`, 
-        models: [] 
-      });
-    }
-
-    const data = await r.json();
-    let models: string[] = [];
-
-    if (data.data && Array.isArray(data.data)) {
-      models = data.data.map((m: any) => m.id || m.name || m);
-    } else if (Array.isArray(data)) {
-      models = data.map((m: any) => m.id || m.name || m);
-    } else if (data.models && Array.isArray(data.models)) {
-      models = data.models.map((m: any) => m.id || m.name || m);
-    }
-
-    res.json({ success: true, resolvedUrl: targetUrl, models: models.filter(m => typeof m === 'string') });
-  } catch (e: any) {
-    console.error("Proxy Test Error:", e);
-    let errorMessage = e.message;
-    if (e.code === 'ECONNREFUSED') {
-      const isLocal = e.address === '127.0.0.1' || e.address === 'localhost';
-      errorMessage = isLocal 
-        ? `CONNECTION REFUSED: Cloud proxy cannot reach localhost:${e.port}. Expose your local server with an HTTPS tunnel (ngrok / Cloudflare Tunnel) and enter the public https://.../v1 URL.`
-        : `Connection Refused (${e.address}:${e.port}). Ensure the GPU server/tunnel is running and accessible.`;
-    }
-    res.json({ success: false, error: errorMessage, models: [] });
   }
+
+  return res.json({
+    success: true,
+    resolvedUrl: probe.baseUrl,
+    state: probe.state,
+    latencyMs: probe.latencyMs,
+    models: probe.discoveredModels
+  });
 });
 
 app.post("/api/chat/custom", async (req, res) => {
@@ -3999,7 +4247,12 @@ app.post("/api/chat/custom", async (req, res) => {
     contextWindow = 32768,
     enableToolCalling = true,
     enableWebServerTools = false,
-    timeoutMs = 45000
+    timeoutMs = 45000,
+    fallbackModels = [],
+    maxRetries = 2,
+    rateLimitBackoffSec = 5,
+    circuitBreakerThreshold = 3,
+    autoFallbackToCloud = true
   } = req.body;
 
   if (!baseUrl || !modelId || !messages) {
@@ -4007,8 +4260,97 @@ app.post("/api/chat/custom", async (req, res) => {
   }
 
   const cleanBase = String(baseUrl).trim().replace(/\/+$/, "");
-  let targetUrl = cleanBase;
+  const allowPrivate = providerAllowsPrivate("custom", { explicitBaseUrl: cleanBase });
+  const effectiveMaxRetries = Math.min(4, Math.max(0, Number(maxRetries) || 0));
+  const baseBackoffMs = Math.min(60_000, Math.max(1_000, (Number(rateLimitBackoffSec) || 5) * 1000));
 
+  endpointResilience.ensureRecord({
+    baseUrl: cleanBase,
+    apiFormat,
+    provider: "custom",
+    apiKey: typeof apiKey === "string" ? apiKey : undefined,
+    circuitBreakerThreshold: Number(circuitBreakerThreshold) || 3,
+    baseBackoffMs
+  });
+
+  const routingTrace: Array<{
+    stage: string;
+    target: string;
+    status: "ok" | "retry" | "skipped" | "error" | "fallback";
+    statusCode?: number;
+    latencyMs?: number;
+    backoffMs?: number;
+    detail?: string;
+  }> = [];
+
+  const runCloudFallback = async (reason: string, finalMessages: any[], proxyToolCalls: any[]) => {
+    if (!autoFallbackToCloud) return null;
+    const candidates = Array.from(
+      new Set([
+        ...(Array.isArray(fallbackModels) ? fallbackModels.filter((m: any) => typeof m === "string" && m.trim()) : []),
+        "alo-free",
+        "alo-auto"
+      ])
+    );
+
+    const normalizedMsgs = (Array.isArray(finalMessages) ? finalMessages : []).map((m: any) => ({
+      role: (m.role === "system" || m.role === "assistant" || m.role === "tool" ? m.role : "user") as
+        | "system"
+        | "user"
+        | "assistant"
+        | "tool",
+      content: typeof m.content === "string" ? m.content : JSON.stringify(m.content || "")
+    }));
+
+    for (const fbModel of candidates) {
+      const fbStart = Date.now();
+      const gwRes = await executeGatewayChat({
+        model: fbModel,
+        messages: normalizedMsgs,
+        protocol: "playground",
+        serviceKind: "chat",
+        aloKeyId: "internal-custom-fallback",
+        aloKeyName: "Custom Endpoint Resilient Fallback"
+      });
+      if (gwRes.success && gwRes.content) {
+        routingTrace.push({
+          stage: "cloud_fallback",
+          target: `${gwRes.provider}:${gwRes.model}`,
+          status: "fallback",
+          statusCode: 200,
+          latencyMs: Date.now() - fbStart,
+          detail: reason
+        });
+        return {
+          success: true,
+          fallbackUsed: true,
+          fallbackReason: reason,
+          fallbackProvider: gwRes.provider,
+          fallbackModel: gwRes.model,
+          content: gwRes.content,
+          choices: [{ message: { role: "assistant", content: gwRes.content } }],
+          toolCalls: proxyToolCalls.length ? proxyToolCalls : undefined,
+          routingTrace,
+          usage: {
+            prompt_tokens: gwRes.inputTokens,
+            completion_tokens: gwRes.outputTokens,
+            total_tokens: gwRes.inputTokens + gwRes.outputTokens
+          }
+        };
+      }
+      routingTrace.push({
+        stage: "cloud_fallback",
+        target: fbModel,
+        status: "error",
+        statusCode: gwRes.statusCode || 502,
+        latencyMs: Date.now() - fbStart,
+        detail: gwRes.error || "Fallback route unavailable"
+      });
+    }
+    return null;
+  };
+
+  let targetUrl = cleanBase;
   if (apiFormat === "ollama-native") {
     const rootUrl = cleanBase.replace(/\/(v1|api)(\/.*)?$/, "");
     targetUrl = `${rootUrl}/api/chat`;
@@ -4020,11 +4362,129 @@ app.post("/api/chat/custom", async (req, res) => {
     }
   }
 
-  try {
-    const proxyToolCalls: any[] = [];
-    let workingMessages = Array.isArray(messages) ? [...messages] : [];
+  const proxyToolCalls: any[] = [];
+  let workingMessages = Array.isArray(messages) ? [...messages] : [];
 
-    // ENABLE_WEB_SERVER_TOOLS: Run proxy-side WebSearch before forwarding to OpenAI/Ollama/NVIDIA NIM upstreams
+  const fetchWithBackoff = async (url: string, headers: Record<string, string>, bodyStr: string) => {
+    let lastErr: any = null;
+    for (let attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
+      const attemptStart = Date.now();
+      try {
+        const response = await outboundFetch(url, {
+          method: "POST",
+          headers,
+          body: bodyStr,
+          allowPrivate,
+          allowHttp: true,
+          timeoutMs: Math.max(5_000, Number(timeoutMs) || 45_000)
+        });
+        const latencyMs = Date.now() - attemptStart;
+        if (response.ok) {
+          endpointResilience.recordSuccess(cleanBase, latencyMs, response.status);
+          routingTrace.push({
+            stage: "custom_primary",
+            target: url,
+            status: "ok",
+            statusCode: response.status,
+            latencyMs
+          });
+          return { response, latencyMs };
+        }
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        if (isRetryableStatus(response.status) && attempt < effectiveMaxRetries) {
+          const sleepMs = Math.min(
+            20_000,
+            computeBackoffMs({
+              attempt: attempt + 1,
+              baseMs: baseBackoffMs,
+              maxMs: 20_000,
+              retryAfterMs
+            })
+          );
+          endpointResilience.recordFailure({
+            baseUrl: cleanBase,
+            statusCode: response.status,
+            error: `HTTP ${response.status} (retrying)`,
+            latencyMs,
+            retryAfterMs,
+            baseBackoffMs
+          });
+          routingTrace.push({
+            stage: "custom_primary",
+            target: url,
+            status: "retry",
+            statusCode: response.status,
+            latencyMs,
+            backoffMs: sleepMs,
+            detail: `Retrying attempt ${attempt + 1}/${effectiveMaxRetries} after ${Math.round(sleepMs / 1000)}s`
+          });
+          await new Promise((r) => setTimeout(r, sleepMs));
+          continue;
+        }
+        endpointResilience.recordFailure({
+          baseUrl: cleanBase,
+          statusCode: response.status,
+          error: `HTTP ${response.status}`,
+          latencyMs,
+          retryAfterMs,
+          baseBackoffMs
+        });
+        return { response, latencyMs, retryAfterMs };
+      } catch (err: any) {
+        lastErr = err;
+        const latencyMs = Date.now() - attemptStart;
+        endpointResilience.recordFailure({
+          baseUrl: cleanBase,
+          statusCode: 502,
+          error: err?.message || "Network error",
+          latencyMs,
+          baseBackoffMs
+        });
+        if (attempt < effectiveMaxRetries) {
+          const sleepMs = Math.min(
+            12_000,
+            computeBackoffMs({ attempt: attempt + 1, baseMs: baseBackoffMs, maxMs: 12_000 })
+          );
+          routingTrace.push({
+            stage: "custom_primary",
+            target: url,
+            status: "retry",
+            statusCode: 502,
+            latencyMs,
+            backoffMs: sleepMs,
+            detail: err?.message || "Network failure"
+          });
+          await new Promise((r) => setTimeout(r, sleepMs));
+          continue;
+        }
+      }
+    }
+    throw lastErr || new Error("Custom endpoint failed after retries");
+  };
+
+  try {
+    // Check circuit breaker before hitting a known-unhealthy custom endpoint
+    const gate = endpointResilience.canAttempt(cleanBase);
+    if (!gate.allowed) {
+      routingTrace.push({
+        stage: "custom_primary",
+        target: targetUrl,
+        status: "skipped",
+        statusCode: 503,
+        backoffMs: gate.retryAfterMs,
+        detail: gate.reason
+      });
+      const fbPayload = await runCloudFallback(gate.reason || "Custom endpoint circuit open", workingMessages, proxyToolCalls);
+      if (fbPayload) return res.json(fbPayload);
+      return res.status(503).json({
+        success: false,
+        error: gate.reason || "Custom endpoint is temporarily in cooldown.",
+        retryAfterMs: gate.retryAfterMs,
+        routingTrace
+      });
+    }
+
+    // ENABLE_WEB_SERVER_TOOLS: Run proxy-side WebSearch before forwarding
     if (enableWebServerTools) {
       const lastUser = [...workingMessages].reverse().find((m: any) => m.role === "user")?.content || "";
       if (lastUser && (isSearchRequired(lastUser) || lastUser.toLowerCase().includes("search") || lastUser.toLowerCase().includes("latest"))) {
@@ -4058,7 +4518,6 @@ app.post("/api/chat/custom", async (req, res) => {
       }
     }
 
-    // Apply lightweight context budgeting notice when contextWindow < 32K
     const effectiveLimit = Number(contextWindow) || 32768;
     const { finalMessages } = compactMessagesForBudget(workingMessages, "", effectiveLimit);
 
@@ -4075,22 +4534,29 @@ app.post("/api/chat/custom", async (req, res) => {
       };
       if (apiKey) headers["x-api-key"] = apiKey;
 
-      const response = await fetch(targetUrl, {
-        method: "POST",
+      const { response } = await fetchWithBackoff(
+        targetUrl,
         headers,
-        body: JSON.stringify({
+        JSON.stringify({
           model: modelId,
           system: systemMsg || undefined,
           messages: anthropicMsgs,
           max_tokens: 4096,
           tools: enableToolCalling ? anthropicTools : undefined
-        }),
-        signal: AbortSignal.timeout(timeoutMs)
-      });
+        })
+      );
 
       const text = await response.text();
       if (!response.ok) {
-        return res.status(response.status).json({ success: false, error: text || "Anthropic-compatible custom endpoint error" });
+        if (isRetryableStatus(response.status)) {
+          const fb = await runCloudFallback(`Custom endpoint returned HTTP ${response.status}`, finalMessages, proxyToolCalls);
+          if (fb) return res.json(fb);
+        }
+        return res.status(response.status).json({
+          success: false,
+          error: redactSecretsInText(text || "Anthropic-compatible custom endpoint error"),
+          routingTrace
+        });
       }
       const data = JSON.parse(text);
       const content = Array.isArray(data.content)
@@ -4101,6 +4567,7 @@ app.post("/api/chat/custom", async (req, res) => {
         content,
         choices: [{ message: { role: "assistant", content } }],
         toolCalls: proxyToolCalls.length ? proxyToolCalls : undefined,
+        routingTrace,
         usage: data.usage
       });
     }
@@ -4109,21 +4576,28 @@ app.post("/api/chat/custom", async (req, res) => {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
 
-      const response = await fetch(targetUrl, {
-        method: "POST",
+      const { response } = await fetchWithBackoff(
+        targetUrl,
         headers,
-        body: JSON.stringify({
+        JSON.stringify({
           model: modelId,
           messages: finalMessages,
           stream: false,
           options: { num_ctx: effectiveLimit }
-        }),
-        signal: AbortSignal.timeout(timeoutMs)
-      });
+        })
+      );
 
       const text = await response.text();
       if (!response.ok) {
-        return res.status(response.status).json({ success: false, error: text || "Ollama native endpoint error" });
+        if (isRetryableStatus(response.status)) {
+          const fb = await runCloudFallback(`Ollama endpoint returned HTTP ${response.status}`, finalMessages, proxyToolCalls);
+          if (fb) return res.json(fb);
+        }
+        return res.status(response.status).json({
+          success: false,
+          error: redactSecretsInText(text || "Ollama native endpoint error"),
+          routingTrace
+        });
       }
       const data = JSON.parse(text);
       const content = data.message?.content || data.response || "";
@@ -4131,11 +4605,12 @@ app.post("/api/chat/custom", async (req, res) => {
         success: true,
         content,
         choices: [{ message: { role: "assistant", content } }],
-        toolCalls: proxyToolCalls.length ? proxyToolCalls : undefined
+        toolCalls: proxyToolCalls.length ? proxyToolCalls : undefined,
+        routingTrace
       });
     }
 
-    // Default: OpenAI-compatible (vLLM / RunPod / Tunneled Ollama /v1 / NVIDIA NIM)
+    // Default: OpenAI-compatible (remote vLLM / RunPod / Ollama /v1 / CPU server / NVIDIA NIM)
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
 
@@ -4155,12 +4630,7 @@ app.post("/api/chat/custom", async (req, res) => {
         bodyPayload.tool_choice = "auto";
       }
 
-      let response = await fetch(targetUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(timeoutMs)
-      });
+      let { response } = await fetchWithBackoff(targetUrl, headers, JSON.stringify(bodyPayload));
 
       // Fallback cleanly if upstream model does not have --enable-auto-tool-choice configured
       if (!response.ok && bodyPayload.tools) {
@@ -4168,24 +4638,33 @@ app.post("/api/chat/custom", async (req, res) => {
         if (errSnippet.toLowerCase().includes("tool") || response.status === 400 || response.status === 422) {
           delete bodyPayload.tools;
           delete bodyPayload.tool_choice;
-          response = await fetch(targetUrl, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(bodyPayload),
-            signal: AbortSignal.timeout(timeoutMs)
-          });
+          const retry = await fetchWithBackoff(targetUrl, headers, JSON.stringify(bodyPayload));
+          response = retry.response;
         } else {
-          return res.status(response.status).json({ success: false, error: errSnippet || "Custom endpoint error" });
+          if (isRetryableStatus(response.status)) {
+            const fb = await runCloudFallback(`Custom endpoint returned HTTP ${response.status}`, finalMessages, proxyToolCalls);
+            if (fb) return res.json(fb);
+          }
+          return res.status(response.status).json({
+            success: false,
+            error: redactSecretsInText(errSnippet || "Custom endpoint error"),
+            routingTrace
+          });
         }
       }
 
       const text = await response.text();
       if (!response.ok) {
+        if (isRetryableStatus(response.status)) {
+          const fb = await runCloudFallback(`Custom endpoint returned HTTP ${response.status}`, finalMessages, proxyToolCalls);
+          if (fb) return res.json(fb);
+        }
         let errorJson;
         try { errorJson = JSON.parse(text); } catch {}
         return res.status(response.status).json({
           success: false,
-          error: errorJson?.error?.message || text || "Custom endpoint error"
+          error: redactSecretsInText(errorJson?.error?.message || text || "Custom endpoint error"),
+          routingTrace
         });
       }
 
@@ -4194,10 +4673,12 @@ app.post("/api/chat/custom", async (req, res) => {
         data = JSON.parse(text);
       } catch {
         const snippet = text.trim().slice(0, 120);
+        const fb = await runCloudFallback("Custom endpoint returned invalid JSON", finalMessages, proxyToolCalls);
+        if (fb) return res.json(fb);
         if (text.trim().startsWith("<")) {
-          return res.status(500).json({ success: false, error: `Received HTML instead of JSON from ${targetUrl}. Verify your /v1 URL or tunnel status. Snippet: ${snippet}` });
+          return res.status(500).json({ success: false, error: `Received HTML instead of JSON from ${targetUrl}. Verify your /v1 URL or tunnel status. Snippet: ${snippet}`, routingTrace });
         }
-        return res.status(500).json({ success: false, error: `Invalid JSON response from custom endpoint. Snippet: ${snippet}` });
+        return res.status(500).json({ success: false, error: `Invalid JSON response from custom endpoint. Snippet: ${snippet}`, routingTrace });
       }
 
       const msg = data.choices?.[0]?.message;
@@ -4230,18 +4711,24 @@ app.post("/api/chat/custom", async (req, res) => {
       return res.json({
         success: true,
         ...data,
-        toolCalls: proxyToolCalls.length ? proxyToolCalls : undefined
+        toolCalls: proxyToolCalls.length ? proxyToolCalls : undefined,
+        routingTrace
       });
     }
   } catch (error: any) {
     console.error("Custom AI Request Error:", error);
-    let errorMessage = error.name === "TimeoutError"
-      ? `GPU server request timed out after ${Math.round(timeoutMs / 1000)}s.`
-      : error.message;
-    if (error.code === 'ECONNREFUSED') {
-      errorMessage = `Could not connect to custom server (${error.address}:${error.port}). Verify the tunnel URL and make sure the server is running.`;
-    }
-    return res.status(500).json({ success: false, error: errorMessage });
+    const reason = error?.name === "TimeoutError"
+      ? `Custom endpoint timed out after ${Math.round((Number(timeoutMs) || 45000) / 1000)}s.`
+      : redactSecretsInText(error?.message || "Custom endpoint failure");
+
+    const fb = await runCloudFallback(reason, workingMessages, proxyToolCalls);
+    if (fb) return res.json(fb);
+
+    return res.status(502).json({
+      success: false,
+      error: reason,
+      routingTrace
+    });
   }
 });
 
@@ -4280,9 +4767,26 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  // Warm CPU vector memory embedding cache at startup for instant first retrieval
+  const bootMem = getMemory();
+  if (Array.isArray(bootMem.facts) && bootMem.facts.length > 0) {
+    vectorMemoryEngine.warmFactsCache(bootMem.facts);
+  }
+  // Start lightweight active health monitor for registered custom/local endpoints
+  endpointResilience.startBackgroundMonitor(60_000);
+
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`ALO AI Server running on http://0.0.0.0:${PORT}`);
   });
+
+  const baseShutdown = createGracefulShutdown(server);
+  const shutdown = (signal: string, exitCode = 0) => {
+    endpointResilience.stopBackgroundMonitor();
+    return baseShutdown(signal, exitCode);
+  };
+  installProcessGuards({ shutdown });
+  process.on("SIGTERM", () => shutdown("SIGTERM", 0));
+  process.on("SIGINT", () => shutdown("SIGINT", 0));
 }
 
 startServer();

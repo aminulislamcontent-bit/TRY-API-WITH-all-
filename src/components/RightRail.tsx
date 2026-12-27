@@ -15,14 +15,32 @@ function MemoryManagerWidget() {
   const [facts, setFacts] = React.useState<Array<{text: string, timestamp: string}>>([]);
   const [newFact, setNewFact] = React.useState("");
   const [isLoading, setIsLoading] = React.useState(false);
+  const [vectorStats, setVectorStats] = React.useState<{
+    cacheEntries: number;
+    cacheHitRatePct: number;
+    avgRetrievalMs: number;
+    dedupSimilarityThreshold: number;
+  } | null>(null);
 
   const fetchMemory = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch("/api/memory");
-      if (res.ok) {
-        const data = await res.json();
+      const [memRes, statsRes] = await Promise.all([
+        fetch("/api/memory"),
+        fetch("/api/memory/stats")
+      ]);
+      if (memRes.ok) {
+        const data = await memRes.json();
         setFacts(data.facts || []);
+      }
+      if (statsRes.ok) {
+        const s = await statsRes.json();
+        setVectorStats({
+          cacheEntries: s.cacheEntries ?? 0,
+          cacheHitRatePct: s.cacheHitRatePct ?? 0,
+          avgRetrievalMs: s.avgRetrievalMs ?? 0,
+          dedupSimilarityThreshold: s.config?.dedupSimilarityThreshold ?? 0.78
+        });
       }
     } catch (e) {
       console.error("Failed to fetch memory in widget:", e);
@@ -34,6 +52,28 @@ function MemoryManagerWidget() {
   React.useEffect(() => {
     fetchMemory();
   }, []);
+
+  const handleThresholdChange = async (nextVal: number) => {
+    setVectorStats((prev) => (prev ? { ...prev, dedupSimilarityThreshold: nextVal } : prev));
+    try {
+      const res = await fetch("/api/memory/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dedupSimilarityThreshold: nextVal })
+      });
+      if (res.ok) {
+        const d = await res.json();
+        if (d.stats) {
+          setVectorStats({
+            cacheEntries: d.stats.cacheEntries ?? 0,
+            cacheHitRatePct: d.stats.cacheHitRatePct ?? 0,
+            avgRetrievalMs: d.stats.avgRetrievalMs ?? 0,
+            dedupSimilarityThreshold: d.stats.config?.dedupSimilarityThreshold ?? nextVal
+          });
+        }
+      }
+    } catch {}
+  };
 
   const handleAddMemory = async () => {
     if (!newFact.trim()) return;
@@ -47,6 +87,14 @@ function MemoryManagerWidget() {
         const data = await res.json();
         setFacts(data.memory?.facts || []);
         setNewFact("");
+        if (data.vectorStats) {
+          setVectorStats({
+            cacheEntries: data.vectorStats.cacheEntries ?? 0,
+            cacheHitRatePct: data.vectorStats.cacheHitRatePct ?? 0,
+            avgRetrievalMs: data.vectorStats.avgRetrievalMs ?? 0,
+            dedupSimilarityThreshold: data.vectorStats.config?.dedupSimilarityThreshold ?? 0.78
+          });
+        }
       }
     } catch (e) {
       console.error("Failed to add memory in widget:", e);
@@ -69,8 +117,59 @@ function MemoryManagerWidget() {
     }
   };
 
+  const handleRebuildCache = async () => {
+    try {
+      const res = await fetch("/api/memory/cache/clear", { method: "POST" });
+      if (res.ok) {
+        const d = await res.json();
+        if (d.stats) {
+          setVectorStats({
+            cacheEntries: d.stats.cacheEntries ?? 0,
+            cacheHitRatePct: d.stats.cacheHitRatePct ?? 0,
+            avgRetrievalMs: d.stats.avgRetrievalMs ?? 0,
+            dedupSimilarityThreshold: d.stats.config?.dedupSimilarityThreshold ?? 0.78
+          });
+        }
+      }
+    } catch {}
+  };
+
   return (
     <div className="space-y-3 font-sans">
+      {vectorStats && (
+        <div className="p-2 bg-[#141419] border border-[#1f1f26] space-y-2 text-[10px] font-mono">
+          <div className="flex items-center justify-between text-zinc-400">
+            <span>CPU Cache: {vectorStats.cacheEntries} vec</span>
+            <span className="text-emerald-400">{vectorStats.cacheHitRatePct}% hit</span>
+          </div>
+          <div className="flex items-center justify-between text-zinc-500">
+            <span>Avg Lookup: {vectorStats.avgRetrievalMs}ms</span>
+            <button
+              type="button"
+              onClick={handleRebuildCache}
+              className="text-zinc-400 hover:text-rose-300 underline cursor-pointer border-0 bg-transparent p-0"
+            >
+              Rewarm
+            </button>
+          </div>
+          <label className="block space-y-1 text-zinc-400">
+            <span className="flex justify-between">
+              <span>Dedup Threshold</span>
+              <span className="text-zinc-200">{vectorStats.dedupSimilarityThreshold.toFixed(2)}</span>
+            </span>
+            <input
+              type="range"
+              min={0.5}
+              max={0.95}
+              step={0.02}
+              value={vectorStats.dedupSimilarityThreshold}
+              onChange={(e) => handleThresholdChange(Number(e.target.value))}
+              className="w-full accent-rose-500 cursor-pointer"
+            />
+          </label>
+        </div>
+      )}
+
       <div className="space-y-2 max-h-48 overflow-y-auto no-scrollbar">
         {isLoading ? (
           <div className="text-center py-4 text-zinc-600 text-[10px] animate-pulse">Loading...</div>

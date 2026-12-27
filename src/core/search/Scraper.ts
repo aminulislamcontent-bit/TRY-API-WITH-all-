@@ -1,56 +1,57 @@
 import * as cheerio from "cheerio";
 
 export class Scraper {
-  private static BLOCKED_HOSTS = [
-    "localhost", "127.0.0.1", "0.0.0.0",
-    "169.254.169.254", // AWS/GCP Metadata
-  ];
-
-  private static BLOCKED_PROTOCOLS = ["file:", "ftp:", "gopher:", "mailto:"];
-
   public static validateUrl(urlStr: string): void {
+    let url: URL;
     try {
-      const url = new URL(urlStr);
-      
-      if (this.BLOCKED_PROTOCOLS.includes(url.protocol)) {
-        throw new Error(`Protocol ${url.protocol} is blocked for security reasons.`);
-      }
-
-      const hostname = url.hostname.toLowerCase();
-
-      // Block local and private IPs
-      if (
-        this.BLOCKED_HOSTS.includes(hostname) ||
-        hostname.startsWith("10.") ||
-        hostname.startsWith("192.168.") ||
-        hostname.match(/^172\.(1[6-9]|2[0-9]|3[0-1])\./) || // 172.16.0.0 - 172.31.255.255
-        hostname.endsWith(".local") ||
-        hostname.endsWith(".internal")
-      ) {
-        throw new Error("Access to local/private networks is restricted (SSRF Protection).");
-      }
-    } catch (err: any) {
-      throw new Error(`Invalid or restricted URL: ${err.message}`);
+      url = new URL(urlStr);
+    } catch {
+      throw new Error("Invalid or restricted URL: malformed URL.");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new Error(`Invalid or restricted URL: protocol ${url.protocol} is blocked.`);
+    }
+    const hostname = url.hostname.toLowerCase();
+    if (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "0.0.0.0" ||
+      hostname === "169.254.169.254" ||
+      hostname.startsWith("10.") ||
+      hostname.startsWith("192.168.") ||
+      /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(hostname) ||
+      hostname.endsWith(".local") ||
+      hostname.endsWith(".internal")
+    ) {
+      throw new Error("Invalid or restricted URL: access to local/private networks is restricted.");
     }
   }
 
   public static async scrape(urlStr: string, timeout = 8000): Promise<string> {
     try {
       this.validateUrl(urlStr);
+      if (typeof window !== "undefined") {
+        return "[Scraping unavailable in browser runtime; use server /v1/search or /v1/tools/web-fetch]";
+      }
+      const registeredFetch = (globalThis as Record<string, unknown>).__aloOutboundFetch as
+        | ((url: string, init: Record<string, unknown>) => Promise<Response>)
+        | undefined;
+      if (!registeredFetch) {
+        return "[Scraping unavailable: server outbound transport not initialized]";
+      }
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeout);
-
-      const response = await fetch(urlStr, {
+      const response = await registeredFetch(urlStr, {
+        allowPrivate: false,
+        allowHttp: true,
+        timeoutMs: timeout,
+        maxRedirects: 4,
+        maxBytes: 2 * 1024 * 1024,
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
           "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
           "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-        },
-        signal: controller.signal
+        }
       });
-
-      clearTimeout(timeoutId);
 
       if (!response.ok) return `[HTTP ${response.status}]`;
 

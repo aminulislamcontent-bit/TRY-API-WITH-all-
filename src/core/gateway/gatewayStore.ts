@@ -17,6 +17,8 @@ import {
   ProxyPoolNode,
   QuotaLedgerEntry,
   QuotaSummary,
+  RotationDecisionTrace,
+  RotationSimulationResult,
   SmartCombo,
   TunnelBridgeConfig,
   VideoJobRecord
@@ -26,6 +28,7 @@ import {
   getProviderRegistry,
   resolvePersistentDataDir
 } from "./providerRegistry";
+import { computeBackoffMs } from "./endpointResilience";
 
 export const CANONICAL_ALO_BASE_URL = "https://api.alolabs.net/v1";
 
@@ -1241,6 +1244,118 @@ export function resetAccountCooldown(id: string): boolean {
   return true;
 }
 
+export function simulateCredentialRotation(
+  provider: string,
+  strategy: AccountRotationStrategy
+): RotationSimulationResult {
+  const store = loadGatewayStore();
+  const now = Date.now();
+  const normalized = provider.trim().toLowerCase();
+  const allForProvider = store.accounts.filter((a) => a.provider.toLowerCase() === normalized);
+
+  const trace: RotationDecisionTrace[] = [];
+  const eligible: StoredAccountRecord[] = [];
+
+  for (const a of allForProvider) {
+    const util = a.dailyTokenQuota > 0 ? Math.round((a.usedTokensToday / a.dailyTokenQuota) * 1000) / 10 : 0;
+    let skipReason: string | undefined;
+    if (!a.isActive) skipReason = "disabled";
+    else if (a.needsReauth) skipReason = "needs_reauth";
+    else if (a.expiresAt && new Date(a.expiresAt).getTime() <= now) skipReason = "expired";
+    else if (a.cooldownUntil && a.cooldownUntil > now) skipReason = "in_cooldown";
+    else if (a.usedTokensToday >= a.dailyTokenQuota) skipReason = "quota_exhausted";
+
+    if (skipReason) {
+      trace.push({
+        accountId: a.id,
+        label: a.label,
+        provider: a.provider,
+        priority: a.priority,
+        weight: a.weight,
+        utilizationPct: util,
+        consecutiveErrors: a.consecutiveErrors,
+        eligible: false,
+        skipReason,
+        score: -1
+      });
+    } else {
+      eligible.push(a);
+    }
+  }
+
+  const scoreFor = (a: StoredAccountRecord): number => {
+    if (strategy === "weighted") return Number(((a.weight || 100) / (a.requestsToday + 1)).toFixed(2));
+    if (strategy === "least_used") return Math.max(0, 1000 - Math.round(a.usedTokensToday / 1000));
+    if (strategy === "lowest_utilization") {
+      return a.dailyTokenQuota > 0 ? Math.round((1 - a.usedTokensToday / a.dailyTokenQuota) * 100) : 0;
+    }
+    if (strategy === "least_recently_used") {
+      return a.lastUsedAt ? Math.max(0, 100 - Math.min(100, Math.round((now - new Date(a.lastUsedAt).getTime()) / 60000))) : 999;
+    }
+    if (strategy === "health_based") {
+      const base = a.healthStatus === "healthy" ? 100 : a.healthStatus === "unverified" ? 70 : 30;
+      return Math.max(0, base - a.consecutiveErrors * 15);
+    }
+    return Math.max(1, 100 - a.priority);
+  };
+
+  if (strategy === "least_used") {
+    eligible.sort((a, b) => a.usedTokensToday - b.usedTokensToday || a.priority - b.priority);
+  } else if (strategy === "priority_failover") {
+    eligible.sort((a, b) => a.priority - b.priority || a.consecutiveErrors - b.consecutiveErrors);
+  } else if (strategy === "weighted") {
+    eligible.sort((a, b) => (b.weight || 100) / (b.requestsToday + 1) - (a.weight || 100) / (a.requestsToday + 1));
+  } else if (strategy === "least_recently_used") {
+    eligible.sort((a, b) => {
+      const ta = a.lastUsedAt ? new Date(a.lastUsedAt).getTime() : 0;
+      const tb = b.lastUsedAt ? new Date(b.lastUsedAt).getTime() : 0;
+      return ta - tb || a.priority - b.priority;
+    });
+  } else if (strategy === "lowest_utilization") {
+    eligible.sort((a, b) => {
+      const ua = a.dailyTokenQuota > 0 ? a.usedTokensToday / a.dailyTokenQuota : 1;
+      const ub = b.dailyTokenQuota > 0 ? b.usedTokensToday / b.dailyTokenQuota : 1;
+      return ua - ub || a.priority - b.priority;
+    });
+  } else if (strategy === "health_based") {
+    const rank = (h?: AccountHealthStatus) =>
+      h === "healthy" ? 0 : h === "unverified" ? 1 : h === "degraded" ? 2 : 3;
+    eligible.sort((a, b) => rank(a.healthStatus) - rank(b.healthStatus) || a.consecutiveErrors - b.consecutiveErrors);
+  } else {
+    eligible.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+  }
+
+  for (const a of eligible) {
+    const util = a.dailyTokenQuota > 0 ? Math.round((a.usedTokensToday / a.dailyTokenQuota) * 1000) / 10 : 0;
+    trace.push({
+      accountId: a.id,
+      label: a.label,
+      provider: a.provider,
+      priority: a.priority,
+      weight: a.weight,
+      utilizationPct: util,
+      consecutiveErrors: a.consecutiveErrors,
+      eligible: true,
+      score: scoreFor(a)
+    });
+  }
+
+  const winner = eligible[0] || null;
+  return {
+    provider: normalized,
+    strategy,
+    selected: winner
+      ? {
+          id: winner.id,
+          label: winner.label,
+          provider: winner.provider,
+          keyPreview: winner.keyPreview
+        }
+      : null,
+    trace
+  };
+}
+
 export function getCandidateAccountsForProvider(
   provider: string,
   strategy: AccountRotationStrategy,
@@ -1280,6 +1395,27 @@ export function getCandidateAccountsForProvider(
       const scoreB = (b.weight || 100) / (b.requestsToday + 1);
       return scoreB - scoreA;
     });
+  } else if (strategy === "least_recently_used") {
+    eligible.sort((a, b) => {
+      const ta = a.lastUsedAt ? new Date(a.lastUsedAt).getTime() : 0;
+      const tb = b.lastUsedAt ? new Date(b.lastUsedAt).getTime() : 0;
+      return ta - tb || a.priority - b.priority;
+    });
+  } else if (strategy === "lowest_utilization") {
+    eligible.sort((a, b) => {
+      const ua = a.dailyTokenQuota > 0 ? a.usedTokensToday / a.dailyTokenQuota : 1;
+      const ub = b.dailyTokenQuota > 0 ? b.usedTokensToday / b.dailyTokenQuota : 1;
+      return ua - ub || a.priority - b.priority;
+    });
+  } else if (strategy === "health_based") {
+    const rank = (h?: AccountHealthStatus) =>
+      h === "healthy" ? 0 : h === "unverified" ? 1 : h === "degraded" ? 2 : 3;
+    eligible.sort(
+      (a, b) =>
+        rank(a.healthStatus) - rank(b.healthStatus) ||
+        a.consecutiveErrors - b.consecutiveErrors ||
+        a.priority - b.priority
+    );
   } else {
     eligible.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
     if (eligible.length > 1) {
@@ -1356,6 +1492,7 @@ export function recordAccountOutcome(params: {
   tokensUsed: number;
   statusCode?: number;
   errorMsg?: string;
+  retryAfterMs?: number;
   rateLimitQuota?: Partial<ConfirmedProviderQuota>;
 }) {
   if (!params.accountId || params.accountId.startsWith("env-") || params.accountId.startsWith("keyless-")) {
@@ -1390,10 +1527,21 @@ export function recordAccountOutcome(params: {
     if (params.statusCode === 401 || params.statusCode === 403) {
       acct.healthStatus = "needs_reauth";
       acct.needsReauth = true;
-    } else if (params.statusCode === 429 || params.statusCode === 402 || acct.consecutiveErrors >= 2) {
+    } else if (
+      params.statusCode === 429 ||
+      params.statusCode === 402 ||
+      params.statusCode === 503 ||
+      acct.consecutiveErrors >= 2
+    ) {
       acct.healthStatus = "degraded";
-      const backoffSec = params.statusCode === 429 ? 90 : Math.min(300, 30 * acct.consecutiveErrors);
-      acct.cooldownUntil = Date.now() + backoffSec * 1000;
+      const baseMs = params.statusCode === 429 ? 15_000 : 10_000;
+      const backoffMs = computeBackoffMs({
+        attempt: acct.consecutiveErrors,
+        baseMs,
+        maxMs: 300_000,
+        retryAfterMs: params.retryAfterMs
+      });
+      acct.cooldownUntil = Date.now() + backoffMs;
     } else {
       acct.healthStatus = "degraded";
     }

@@ -921,6 +921,11 @@ export default function App() {
               contextWindow: activeCustom.contextWindow || 32768,
               enableToolCalling: activeCustom.enableToolCalling ?? true,
               enableWebServerTools: activeCustom.enableWebServerTools ?? false,
+              fallbackModels: activeCustom.fallbackModels || [],
+              maxRetries: activeCustom.maxRetries ?? 2,
+              rateLimitBackoffSec: activeCustom.rateLimitBackoffSec ?? 5,
+              circuitBreakerThreshold: activeCustom.circuitBreakerThreshold ?? 3,
+              autoFallbackToCloud: activeCustom.autoFallbackToCloud ?? true,
               systemInstruction: customSystemInstruction || systemInstruction,
               messages: [...apiHistory, { role: "user", content: textToProcess }],
               stream: false
@@ -1629,6 +1634,11 @@ export default function App() {
                   contextWindow: matchedCustom.contextWindow || 32768,
                   enableToolCalling: matchedCustom.enableToolCalling ?? true,
                   enableWebServerTools: matchedCustom.enableWebServerTools ?? false,
+                  fallbackModels: matchedCustom.fallbackModels || [],
+                  maxRetries: matchedCustom.maxRetries ?? 2,
+                  rateLimitBackoffSec: matchedCustom.rateLimitBackoffSec ?? 5,
+                  circuitBreakerThreshold: matchedCustom.circuitBreakerThreshold ?? 3,
+                  autoFallbackToCloud: matchedCustom.autoFallbackToCloud ?? true,
                   systemInstruction: finalSystemInstruction || "",
                   messages: [...apiHistory, { role: "user", content: userPayloadText }],
                   stream: false

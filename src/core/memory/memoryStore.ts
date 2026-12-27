@@ -101,6 +101,52 @@ class CognitiveMemoryStore {
     }
   }
 
+  public async searchRelevantMemories(
+    query: string,
+    options?: { topK?: number; minScore?: number }
+  ): Promise<{ results: Array<{ text: string; score: number; source: string }>; retrievalMs: number }> {
+    try {
+      const params = new URLSearchParams({ q: query });
+      if (options?.topK) params.set("topK", String(options.topK));
+      if (options?.minScore) params.set("minScore", String(options.minScore));
+      const res = await fetch(`/api/memory/search?${params.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        return {
+          results: Array.isArray(data.results) ? data.results : [],
+          retrievalMs: typeof data.retrievalMs === "number" ? data.retrievalMs : 0
+        };
+      }
+    } catch (err) {
+      logger.error(`[Memory Vector] Search failed:`, err);
+    }
+    return { results: [], retrievalMs: 0 };
+  }
+
+  public async getVectorStats() {
+    try {
+      const res = await fetch("/api/memory/stats");
+      if (res.ok) return await res.json();
+    } catch (err) {
+      logger.error(`[Memory Vector] Failed to load stats:`, err);
+    }
+    return null;
+  }
+
+  public async updateVectorConfig(partial: Record<string, number>) {
+    try {
+      const res = await fetch("/api/memory/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(partial)
+      });
+      if (res.ok) return await res.json();
+    } catch (err) {
+      logger.error(`[Memory Vector] Failed to update config:`, err);
+    }
+    return null;
+  }
+
   public getMemories() {
     return this.memories;
   }

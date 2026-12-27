@@ -5,6 +5,12 @@ export interface NormalizedMessage {
   content: string;
   name?: string;
   tool_call_id?: string;
+  tool_calls?: Array<{
+    id: string;
+    type: "function";
+    function: { name: string; arguments: string };
+  }>;
+  rawContent?: unknown;
 }
 
 export interface CompressionResult {

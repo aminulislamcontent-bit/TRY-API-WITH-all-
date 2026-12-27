@@ -29,6 +29,7 @@ import {
   revokeAloApiKey,
   rotateAloApiKey,
   rotateMasterEncryptionKey,
+  simulateCredentialRotation,
   toggleAloApiKey,
   updateAloApiKey,
   updateTunnelConfig,
@@ -40,6 +41,7 @@ import {
   verifyAuditLogChain
 } from "./gatewayStore";
 import {
+  BUILTIN_PROVIDER_REGISTRY,
   deleteCustomProviderPlugin,
   getProviderRegistry,
   registerCustomProviderPlugin,
@@ -48,6 +50,29 @@ import {
   updateProviderEntry,
   upsertProviderModel
 } from "./providerRegistry";
+import { getOAuthProviderCatalog } from "./oauthCatalog";
+import {
+  BUILTIN_DOCS,
+  adjustQuota,
+  buildRedactedBackupSnapshot,
+  buildThinkingSnapshotSummary,
+  cancelAgentRun,
+  classifyPromptHeuristic,
+  createAgent,
+  createCodeWorkspace,
+  createJob,
+  createOrganization,
+  createProject,
+  createWorkspace,
+  decideApproval,
+  getPlatformOverview,
+  listCodeWorkspaceFiles,
+  registerTool,
+  startAgentRun,
+  testToolEndpoint,
+  verifyBackupSnapshotObject,
+  writeCodeWorkspaceFile
+} from "./platformStore";
 import {
   executeGatewayChat,
   isSafeUpstreamUrl,
@@ -61,6 +86,25 @@ import {
   normalizeGeminiRequest,
   normalizeOpenAiRequest
 } from "./translator";
+import {
+  computeGatewayMetrics,
+  getAlertState,
+  recordSignal,
+  runAlertEvaluation,
+  updateAlertRules
+} from "./alertEngine";
+import {
+  addCustomEcosystemResource,
+  deleteCustomEcosystemResource,
+  listEcosystemResources
+} from "./ecosystemStore";
+import { estimateTextTokens } from "./compressor";
+import { AccountRotationStrategy } from "../../types";
+import { corsAllowOriginValue, isOriginAllowed, parseCorsPolicy } from "../security/corsPolicy";
+import { updateAgentRunResult } from "./platformStore";
+import { endpointResilience } from "./endpointResilience";
+
+const V1_CORS_POLICY = parseCorsPolicy(process.env.CORS_ALLOWED_ORIGINS, process.env.NODE_ENV);
 
 const keyRpmBuckets = new Map<string, { count: number; resetAt: number }>();
 
@@ -117,11 +161,14 @@ function authenticateV1(
   const check = verifyAloApiKey(rawKey, requiredScope, requestedModel);
   if (!check.valid || !check.key) {
     const status = check.statusCode || 401;
+    if (status === 429) {
+      recordSignal("daily_quota_exhausted", check.error?.slice(0, 60) || "quota");
+    }
     res.status(status).json({
       error: {
         message: check.error || "Unauthorized ALO API Key",
-        type: status === 403 ? "permission_error" : "authentication_error",
-        code: status === 403 ? "alo_key_restricted" : "invalid_alo_api_key"
+        type: status === 403 ? "permission_error" : status === 429 ? "rate_limit_error" : "authentication_error",
+        code: status === 403 ? "alo_key_restricted" : status === 429 ? "alo_quota_exceeded" : "invalid_alo_api_key"
       }
     });
     return null;
@@ -135,6 +182,7 @@ function authenticateV1(
   } else {
     bucket.count += 1;
     if (bucket.count > check.key.rpmLimit) {
+      recordSignal("rate_limited", check.key.id);
       res.status(429).json({
         error: {
           message: `ALO API Key "${check.key.name}" exceeded ${check.key.rpmLimit} RPM limit.`,
@@ -152,11 +200,18 @@ function authenticateV1(
 export function createUnifiedGatewayV1Router() {
   const router = express.Router();
 
-  // Enable standard OpenAI-compatible CORS for external ALO apps
+  // Environment-aware CORS for external coding agents & browser clients (never wildcard in production)
   router.use((req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (origin && isOriginAllowed(V1_CORS_POLICY, origin)) {
+      res.setHeader("Access-Control-Allow-Origin", corsAllowOriginValue(V1_CORS_POLICY, origin));
+      res.setHeader("Vary", "Origin");
+    }
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, x-goog-api-key, x-alo-compression");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Authorization, Content-Type, x-api-key, x-goog-api-key, x-alo-compression, anthropic-version, anthropic-beta"
+    );
     if (req.method === "OPTIONS") {
       return res.status(204).end();
     }
@@ -251,7 +306,9 @@ export function createUnifiedGatewayV1Router() {
       serviceKind: "chat",
       aloKeyId: aloKey.id,
       aloKeyName: aloKey.name,
-      projectScope: aloKey.projectScope
+      projectScope: aloKey.projectScope,
+      tools: normalized.tools,
+      toolChoice: normalized.tool_choice
     });
 
     if (!result.success) {
@@ -264,30 +321,68 @@ export function createUnifiedGatewayV1Router() {
       });
     }
 
+    const hasToolCalls = Boolean(result.toolCalls && result.toolCalls.length > 0);
+
     if (normalized.stream) {
       res.setHeader("Content-Type", "text/event-stream");
       res.setHeader("Cache-Control", "no-cache");
       res.setHeader("Connection", "keep-alive");
 
-      const chunkSize = 48;
-      for (let i = 0; i < result.content.length; i += chunkSize) {
-        const piece = result.content.slice(i, i + chunkSize);
-        const chunk = {
-          id: result.id,
-          object: "chat.completion.chunk",
-          created: Math.floor(Date.now() / 1000),
-          model: result.model,
-          choices: [{ index: 0, delta: { content: piece }, finish_reason: null }]
-        };
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      const created = Math.floor(Date.now() / 1000);
+      if (result.content) {
+        const chunkSize = 48;
+        for (let i = 0; i < result.content.length; i += chunkSize) {
+          const piece = result.content.slice(i, i + chunkSize);
+          res.write(
+            `data: ${JSON.stringify({
+              id: result.id,
+              object: "chat.completion.chunk",
+              created,
+              model: result.model,
+              choices: [{ index: 0, delta: { content: piece }, finish_reason: null }]
+            })}\n\n`
+          );
+        }
+      }
+
+      if (hasToolCalls) {
+        result.toolCalls!.forEach((tc, idx) => {
+          res.write(
+            `data: ${JSON.stringify({
+              id: result.id,
+              object: "chat.completion.chunk",
+              created,
+              model: result.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: idx,
+                        id: tc.id,
+                        type: "function",
+                        function: {
+                          name: tc.name,
+                          arguments: JSON.stringify(tc.arguments ?? {})
+                        }
+                      }
+                    ]
+                  },
+                  finish_reason: null
+                }
+              ]
+            })}\n\n`
+          );
+        });
       }
 
       const finalChunk = {
         id: result.id,
         object: "chat.completion.chunk",
-        created: Math.floor(Date.now() / 1000),
+        created,
         model: result.model,
-        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        choices: [{ index: 0, delta: {}, finish_reason: hasToolCalls ? "tool_calls" : "stop" }],
         usage: {
           prompt_tokens: result.inputTokens,
           completion_tokens: result.outputTokens,
@@ -305,6 +400,7 @@ export function createUnifiedGatewayV1Router() {
         model: result.model,
         content: result.content,
         reasoning: result.reasoning,
+        toolCalls: result.toolCalls,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
         aloMeta: {
@@ -343,7 +439,9 @@ export function createUnifiedGatewayV1Router() {
       serviceKind: "chat",
       aloKeyId: aloKey.id,
       aloKeyName: aloKey.name,
-      projectScope: aloKey.projectScope
+      projectScope: aloKey.projectScope,
+      tools: normalized.tools,
+      toolChoice: normalized.tool_choice
     });
 
     if (!result.success) {
@@ -352,6 +450,8 @@ export function createUnifiedGatewayV1Router() {
         error: { type: "api_error", message: result.error || "ALO Gateway failover exhausted" }
       });
     }
+
+    const hasToolCalls = Boolean(result.toolCalls && result.toolCalls.length > 0);
 
     if (normalized.stream) {
       res.setHeader("Content-Type", "text/event-stream");
@@ -368,29 +468,60 @@ export function createUnifiedGatewayV1Router() {
             role: "assistant",
             model: result.model,
             content: [],
+            stop_reason: null,
+            stop_sequence: null,
             usage: { input_tokens: result.inputTokens, output_tokens: 0 }
           }
         })}\n\n`
       );
-      res.write(
-        `event: content_block_start\ndata: ${JSON.stringify({
-          type: "content_block_start",
-          index: 0,
-          content_block: { type: "text", text: "" }
-        })}\n\n`
-      );
-      res.write(
-        `event: content_block_delta\ndata: ${JSON.stringify({
-          type: "content_block_delta",
-          index: 0,
-          delta: { type: "text_delta", text: result.content }
-        })}\n\n`
-      );
-      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+
+      let blockIdx = 0;
+      if (result.content || !hasToolCalls) {
+        res.write(
+          `event: content_block_start\ndata: ${JSON.stringify({
+            type: "content_block_start",
+            index: blockIdx,
+            content_block: { type: "text", text: "" }
+          })}\n\n`
+        );
+        if (result.content) {
+          res.write(
+            `event: content_block_delta\ndata: ${JSON.stringify({
+              type: "content_block_delta",
+              index: blockIdx,
+              delta: { type: "text_delta", text: result.content }
+            })}\n\n`
+          );
+        }
+        res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: blockIdx })}\n\n`);
+        blockIdx += 1;
+      }
+
+      if (hasToolCalls) {
+        for (const tc of result.toolCalls!) {
+          res.write(
+            `event: content_block_start\ndata: ${JSON.stringify({
+              type: "content_block_start",
+              index: blockIdx,
+              content_block: { type: "tool_use", id: tc.id, name: tc.name, input: {} }
+            })}\n\n`
+          );
+          res.write(
+            `event: content_block_delta\ndata: ${JSON.stringify({
+              type: "content_block_delta",
+              index: blockIdx,
+              delta: { type: "input_json_delta", partial_json: JSON.stringify(tc.arguments ?? {}) }
+            })}\n\n`
+          );
+          res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: blockIdx })}\n\n`);
+          blockIdx += 1;
+        }
+      }
+
       res.write(
         `event: message_delta\ndata: ${JSON.stringify({
           type: "message_delta",
-          delta: { stop_reason: "end_turn", stop_sequence: null },
+          delta: { stop_reason: hasToolCalls ? "tool_use" : "end_turn", stop_sequence: null },
           usage: { output_tokens: result.outputTokens }
         })}\n\n`
       );
@@ -403,6 +534,7 @@ export function createUnifiedGatewayV1Router() {
         id: result.id,
         model: result.model,
         content: result.content,
+        toolCalls: result.toolCalls,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens
       })
@@ -1140,6 +1272,129 @@ export function createUnifiedGatewayV1Router() {
     }
   });
 
+  // 11. Public Sanitized Providers List (/v1/providers)
+  router.get("/providers", (_req, res) => {
+    const snap = getPublicGatewaySnapshot();
+    const providers = snap.providers.map((p) => {
+      const accts = snap.accounts.filter((a) => a.provider === p.id && a.isActive);
+      const healthyCount = accts.filter((a) => a.healthStatus === "healthy").length;
+      const inCooldown = accts.some((a) => a.cooldownUntil && a.cooldownUntil > Date.now());
+      return {
+        id: p.id,
+        name: p.name,
+        category: p.category,
+        adapterType: p.adapterType,
+        capabilities: p.capabilities,
+        accessClass: p.accessClass || (p.category === "local_gpu" ? "LOCAL" : p.category === "free_tier" ? "FREE_API_KEY" : "PAID_API"),
+        freeTierSummary: p.freeTierSummary,
+        isEnabled: p.isEnabled,
+        connectedAccounts: accts.length,
+        healthyAccounts: healthyCount,
+        circuitState: inCooldown ? "OPEN" : "CLOSED"
+      };
+    });
+    return res.json({ data: providers });
+  });
+
+  // 12. Live Model Availability (/v1/models/availability)
+  router.get("/models/availability", (_req, res) => {
+    const snap = getPublicGatewaySnapshot();
+    const now = Date.now();
+    const models = snap.combos.map((c) => {
+      const primaryTarget = c.targets[0];
+      const acct = primaryTarget
+        ? snap.accounts.find((a) => a.provider === primaryTarget.provider && a.isActive)
+        : undefined;
+      const cbOpen = Boolean(acct?.cooldownUntil && acct.cooldownUntil > now);
+      return {
+        id: c.id,
+        name: c.name,
+        type: c.isStableAlias ? "stable_alias" : "smart_combo",
+        serviceKind: c.serviceKind,
+        isActive: c.isActive,
+        primaryProvider: primaryTarget?.provider || "none",
+        providerHealth: acct?.healthStatus || "unverified",
+        circuitState: cbOpen ? "OPEN" : "CLOSED",
+        targetsCount: c.targets.length
+      };
+    });
+    return res.json({ timestamp: new Date().toISOString(), models });
+  });
+
+  // 13. Per-API-Key Usage (/v1/usage)
+  router.get("/usage", (req, res) => {
+    const aloKey = authenticateV1(req, res);
+    if (!aloKey) return;
+    const snap = getPublicGatewaySnapshot();
+    const recent = snap.ledger.filter((r) => r.aloKeyId === aloKey.id).slice(0, 25);
+    return res.json({
+      keyPreview: aloKey.keyPreview,
+      projectScope: aloKey.projectScope,
+      requestsCount: aloKey.requestsCount,
+      usedTokensToday: aloKey.usedTokensToday,
+      dailyTokenQuota: aloKey.dailyTokenQuota,
+      rpmLimit: aloKey.rpmLimit,
+      spentUsd: aloKey.spentUsd || 0,
+      budgetLimitUsd: aloKey.budgetLimitUsd,
+      recent
+    });
+  });
+
+  // 14. Anthropic-compatible Token Estimator (/v1/messages/count_tokens)
+  router.post("/messages/count_tokens", (req, res) => {
+    const normalized = normalizeAnthropicRequest(req.body);
+    const aloKey = authenticateV1(req, res, "chat", normalized.model);
+    if (!aloKey) return;
+    const msgText = normalized.messages
+      .map((m) => `${m.content || ""}${m.tool_calls ? JSON.stringify(m.tool_calls) : ""}`)
+      .join("\n");
+    const toolsText = normalized.tools ? JSON.stringify(normalized.tools) : "";
+    return res.json({
+      input_tokens: estimateTextTokens(`${msgText}\n${toolsText}`)
+    });
+  });
+
+  // 15. Field-whitelisted Web Search Endpoint (/v1/search)
+  router.post("/search", async (req, res) => {
+    const aloKey = authenticateV1(req, res, "tools");
+    if (!aloKey) return;
+    const rawQuery = typeof req.body?.query === "string" ? req.body.query.trim().slice(0, 500) : "";
+    if (!rawQuery) {
+      return res.status(400).json({ error: { message: "query string is required (max 500 chars)." } });
+    }
+    const maxResults = Math.min(20, Math.max(1, Number(req.body?.max_results) || 5));
+    const startTime = Date.now();
+    try {
+      const { getToolRegistry } = await import("../tools/toolRegistry");
+      const registry = await getToolRegistry();
+      const result = await registry["web_search_tool"].run({ query: rawQuery, maxResults });
+      recordQuotaLedgerEntry({
+        id: `ldg-${crypto.randomBytes(5).toString("hex")}`,
+        timestamp: new Date().toISOString(),
+        aloKeyId: aloKey.id,
+        aloKeyName: aloKey.name,
+        projectScope: aloKey.projectScope,
+        provider: "alo-tools",
+        model: "web_search_tool",
+        protocol: "openai",
+        serviceKind: "web_search",
+        status: "success",
+        latencyMs: Date.now() - startTime,
+        inputTokens: estimateTextTokens(rawQuery),
+        outputTokens: 120,
+        tokenSource: "estimated",
+        tokensSaved: 0,
+        estimatedCostUsd: 0,
+        savedCostUsd: 0.005,
+        compressionMode: "off",
+        failoverAttempts: 0
+      });
+      return res.json({ success: true, query: rawQuery, ...result });
+    } catch (err: any) {
+      return res.status(502).json({ error: { message: redactSecretsInText(err?.message || "Search failed") } });
+    }
+  });
+
   return router;
 }
 
@@ -1152,7 +1407,14 @@ export function createGatewayControlRouter() {
     if (!adminSecret) return next();
 
     // OAuth callback validates cryptographic single-use PKCE state parameter
-    if (req.path === "/oauth/openrouter/callback" || req.path === "/security/status") {
+    if (
+      req.path === "/oauth/openrouter/callback" ||
+      req.path === "/oauth/catalog" ||
+      req.path.startsWith("/docs/") ||
+      req.path === "/security/status" ||
+      req.path === "/ready" ||
+      req.path === "/ecosystem"
+    ) {
       return next();
     }
 
@@ -1821,6 +2083,267 @@ setTimeout(function(){ try { window.close(); } catch(e) {} }, 1800);
     return res.json({ ...result, state: getPublicGatewaySnapshot() });
   });
 
+  // Redacted Backup Export & SHA-256 Verification (from alo_api_free)
+  router.get("/security/backup/export", (_req, res) => {
+    const snapshot = buildRedactedBackupSnapshot();
+    appendAuditLog({
+      action: "backup.export",
+      actor: "admin",
+      targetType: "gateway",
+      targetId: "snapshot",
+      summary: `Exported redacted backup snapshot (sha256:${snapshot.checksumSha256.slice(0, 12)}).`,
+      status: "ok"
+    });
+    return res.json({ success: true, snapshot });
+  });
+
+  router.post("/security/backup/verify", (req, res) => {
+    const check = verifyBackupSnapshotObject(req.body);
+    return res.status(check.valid ? 200 : 400).json({ success: check.valid, ...check });
+  });
+
+  // One-click Seed / Re-enable all built-in free-tier providers (from alo_api_free)
+  router.post("/registry/seed-free", (_req, res) => {
+    const seeded: string[] = [];
+    for (const preset of BUILTIN_PROVIDER_REGISTRY) {
+      if (
+        preset.accessClass === "FREE_NO_AUTH" ||
+        preset.accessClass === "FREE_API_KEY" ||
+        preset.category === "free_tier"
+      ) {
+        setProviderEnabled(preset.id, true);
+        seeded.push(preset.id);
+      }
+    }
+    appendAuditLog({
+      action: "registry.seed_free",
+      actor: "admin",
+      targetType: "provider",
+      targetId: "free-tier",
+      summary: `Re-enabled ${seeded.length} built-in free-tier provider presets.`,
+      status: "ok"
+    });
+    return res.json({ success: true, count: seeded.length, seeded, state: getPublicGatewaySnapshot() });
+  });
+
+  // OAuth & Auth Provider Catalog (env-configured booleans only, never secrets)
+  router.get("/oauth/catalog", (_req, res) => {
+    return res.json({ success: true, catalog: getOAuthProviderCatalog() });
+  });
+
+  // Built-in Documentation API (allowlisted doc IDs)
+  router.get("/docs/:docId", (req, res) => {
+    const docId = String(req.params.docId || "");
+    const doc = Object.prototype.hasOwnProperty.call(BUILTIN_DOCS, docId) ? BUILTIN_DOCS[docId] : undefined;
+    if (!doc) {
+      return res.status(404).json({ success: false, error: "Document not found.", available: Object.keys(BUILTIN_DOCS) });
+    }
+    return res.json({ success: true, id: docId, ...doc });
+  });
+
+  // Decisions Classifier & Thinking Analyzer (from alo_api_free; server-side GEMINI_API_KEY optional)
+  router.post("/decisions/classify", async (req, res) => {
+    const prompt = String(req.body?.prompt || "").trim();
+    const hasTools = Boolean(req.body?.hasTools);
+    if (!prompt || prompt.length > 16000) {
+      return res.status(400).json({ success: false, error: "Supply a non-empty prompt (max 16,000 chars)." });
+    }
+    const started = Date.now();
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (apiKey) {
+      try {
+        const { GoogleGenAI } = await import("@google/genai");
+        const ai = new GoogleGenAI({ apiKey });
+        const result = await ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: `Classify this request for an AI model router. Return strict JSON with keys: category (coding|reasoning|research|quick_qa|general), complexityScore (1-10 integer), recommendedAlias (alo-auto|alo-free|alo-coding|alo-reasoning|alo-fast|alo-local), needsTools (boolean), rationale (short string).\n\nHas tools: ${hasTools}\nPrompt: ${prompt.slice(0, 4000)}`,
+          config: { responseMimeType: "application/json" }
+        });
+        const text = result.text || "";
+        const parsed = JSON.parse(text);
+        return res.json({
+          success: true,
+          source: "gemini",
+          category: String(parsed.category || "general"),
+          complexityScore: Number(parsed.complexityScore) || 5,
+          recommendedAlias: String(parsed.recommendedAlias || "alo-auto"),
+          needsTools: Boolean(parsed.needsTools),
+          rationale: redactSecretsInText(String(parsed.rationale || "")),
+          latencyMs: Date.now() - started
+        });
+      } catch {
+        // Fall through to deterministic heuristic classifier
+      }
+    }
+    return res.json({ success: true, ...classifyPromptHeuristic(prompt, hasTools) });
+  });
+
+  router.post("/thinking/analyze", async (req, res) => {
+    const prompt = String(req.body?.prompt || "").trim();
+    const includeGatewaySnapshot = req.body?.includeGatewaySnapshot !== false;
+    if (!prompt || prompt.length > 20000) {
+      return res.status(400).json({ success: false, error: "Supply a non-empty prompt (max 20,000 chars)." });
+    }
+    const started = Date.now();
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (apiKey) {
+      try {
+        const { GoogleGenAI } = await import("@google/genai");
+        const ai = new GoogleGenAI({ apiKey });
+        const snapshotContext = includeGatewaySnapshot ? `\n\n${buildThinkingSnapshotSummary(prompt, true)}` : "";
+        const result = await ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: `You are an AI Gateway diagnostic engineer. Analyze concisely with actionable bullet points.\n\nUser request: ${prompt.slice(0, 6000)}${snapshotContext}`
+        });
+        return res.json({
+          success: true,
+          source: "gemini",
+          analysis: redactSecretsInText(result.text || ""),
+          latencyMs: Date.now() - started
+        });
+      } catch {
+        // Fall through to deterministic snapshot summary
+      }
+    }
+    return res.json({
+      success: true,
+      source: "snapshot_diagnostic",
+      analysis: buildThinkingSnapshotSummary(prompt, includeGatewaySnapshot),
+      latencyMs: Date.now() - started
+    });
+  });
+
+  // Platform Control Plane & AgentOS Routes (from alo_api_free)
+  router.get("/platform/overview", (_req, res) => {
+    return res.json({ success: true, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/organizations", (req, res) => {
+    const result = createOrganization(req.body || {});
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.status(201).json({ success: true, organization: result.organization, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/workspaces", (req, res) => {
+    const result = createWorkspace(req.body || {});
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.status(201).json({ success: true, workspace: result.workspace, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/projects", (req, res) => {
+    const result = createProject(req.body || {});
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.status(201).json({ success: true, project: result.project, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/quota/adjust", (req, res) => {
+    const result = adjustQuota({ ...(req.body || {}), actor: "admin" });
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.status(201).json({ success: true, entry: result.entry, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/jobs", (req, res) => {
+    const job = createJob(req.body || {});
+    return res.status(201).json({ success: true, job, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/approvals/:id/decide", (req, res) => {
+    const decision = req.body?.decision === "approved" ? "approved" : req.body?.decision === "rejected" ? "rejected" : null;
+    if (!decision) return res.status(400).json({ success: false, error: "decision must be 'approved' or 'rejected'." });
+    const note = typeof req.body?.note === "string" ? req.body.note : "";
+    const result = decideApproval(req.params.id, decision, note, "admin");
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.json({ success: true, approval: result.approval, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/tools", (req, res) => {
+    const result = registerTool(req.body || {});
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.status(201).json({ success: true, tool: result.tool, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/tools/:id/test", async (req, res) => {
+    const result = await testToolEndpoint(req.params.id);
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error, platform: getPlatformOverview() });
+    return res.json({ success: true, ...result, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/agents", (req, res) => {
+    const result = createAgent(req.body || {});
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.status(201).json({ success: true, agent: result.agent, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/runs", async (req, res) => {
+    const result = startAgentRun(req.body || {});
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    const run = result.run;
+    if (run.status === "running") {
+      const overview = getPlatformOverview();
+      const agent = overview.agents.find((a) => a.id === run.agentId);
+      const exec = await executeGatewayChat({
+        model: agent?.modelAlias || "alo-coding",
+        messages: [
+          { role: "system", content: agent?.role || "You are a production AI engineering agent." },
+          { role: "user", content: run.goal }
+        ],
+        protocol: "openai",
+        serviceKind: "chat",
+        aloKeyId: "platform-console",
+        aloKeyName: "Platform AgentOS",
+        projectScope: "agentos"
+      });
+      if (exec.success) {
+        updateAgentRunResult(run.id, {
+          status: "completed",
+          output: exec.content,
+          note: `Completed via ${exec.provider}:${exec.model} (${exec.latencyMs}ms).`
+        });
+      } else {
+        updateAgentRunResult(run.id, {
+          status: "failed",
+          output: exec.error || "No active provider account succeeded.",
+          note: `Failed: ${exec.error || "Gateway target error"}`
+        });
+      }
+      const updatedOverview = getPlatformOverview();
+      const updatedRun = updatedOverview.runs.find((r) => r.id === run.id) || run;
+      return res.status(exec.success ? 201 : 502).json({
+        success: exec.success,
+        run: updatedRun,
+        platform: updatedOverview,
+        ...(exec.success ? {} : { error: exec.error })
+      });
+    }
+    return res.status(201).json({ success: true, run, platform: getPlatformOverview() });
+  });
+
+  router.post("/platform/runs/:id/cancel", (req, res) => {
+    const result = cancelAgentRun(req.params.id);
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.json({ success: true, run: result.run, platform: getPlatformOverview() });
+  });
+
+  router.post("/code-agent/workspaces", (req, res) => {
+    const result = createCodeWorkspace(req.body || {});
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.status(201).json({ success: true, workspace: result.workspace, platform: getPlatformOverview() });
+  });
+
+  router.get("/code-agent/workspaces/:id/files", (req, res) => {
+    const result = listCodeWorkspaceFiles(req.params.id);
+    if (result.ok === false) return res.status(404).json({ success: false, error: result.error });
+    return res.json({ success: true, files: result.files });
+  });
+
+  router.post("/code-agent/workspaces/:id/files", (req, res) => {
+    const filePath = String(req.body?.path || "");
+    const content = String(req.body?.content || "");
+    const result = writeCodeWorkspaceFile(req.params.id, filePath, content);
+    if (result.ok === false) return res.status(400).json({ success: false, error: result.error });
+    return res.status(201).json({ success: true, ...result });
+  });
+
   // Gateway Live Playground
   router.post("/playground", async (req, res) => {
     const { model, prompt, systemPrompt, compression } = req.body || {};
@@ -1852,6 +2375,161 @@ setTimeout(function(){ try { window.close(); } catch(e) {} }, 1800);
       ...result,
       state: getPublicGatewaySnapshot()
     });
+  });
+
+  // Readiness Probe (200 if any usable provider/account exists, else 503)
+  router.get("/ready", (_req, res) => {
+    const snap = getPublicGatewaySnapshot();
+    const usableAccounts = snap.accounts.filter((a) => a.isActive && !a.needsReauth);
+    const hasEnvProvider = Boolean(
+      process.env.GEMINI_API_KEY ||
+        process.env.OPENAI_API_KEY ||
+        process.env.ANTHROPIC_API_KEY ||
+        process.env.OPENROUTER_API_KEY ||
+        process.env.GROQ_API_KEY
+    );
+    const ready = usableAccounts.length > 0 || hasEnvProvider;
+    return res.status(ready ? 200 : 503).json({
+      ready,
+      providersTotal: snap.providers.length,
+      providersEnabled: snap.providers.filter((p) => p.isEnabled).length,
+      usableAccounts: usableAccounts.length,
+      envFallbackConfigured: hasEnvProvider,
+      combosActive: snap.combos.filter((c) => c.isActive).length
+    });
+  });
+
+  // Observability Metrics (p95/avg latency, 2xx/4xx/5xx classes, error rate, rolling signals)
+  router.get("/metrics", (_req, res) => {
+    const snap = getPublicGatewaySnapshot();
+    return res.json({ success: true, metrics: computeGatewayMetrics(snap) });
+  });
+
+  // Operational Alert Rules & Evaluation Engine
+  router.get("/alerts", (_req, res) => {
+    return res.json({ success: true, ...getAlertState() });
+  });
+
+  router.put("/alerts/rules", (req, res) => {
+    const result = updateAlertRules(req.body);
+    if (result.ok === false) {
+      return res.status(400).json({ success: false, error: result.error });
+    }
+    return res.json({ success: true, ...getAlertState() });
+  });
+
+  router.post("/alerts/evaluate", async (_req, res) => {
+    const snap = getPublicGatewaySnapshot();
+    const summary = await runAlertEvaluation(snap);
+    return res.json({ success: true, summary, ...getAlertState() });
+  });
+
+  // One-click finish-connect: verify account + discover models + merge into provider registry
+  router.post("/accounts/:id/finish-connect", async (req, res) => {
+    const result = await verifyAccountConnection(req.params.id);
+    const snap = getPublicGatewaySnapshot();
+    const acct = snap.accounts.find((a) => a.id === req.params.id);
+    let registeredModels = 0;
+    if (acct && result.discoveredModels.length > 0) {
+      const spec = getProviderRegistry().find((p) => p.id === acct.provider);
+      const existing = spec?.sampleModels || [];
+      const merged = Array.from(new Set([...result.discoveredModels.slice(0, 30), ...existing])).slice(0, 50);
+      registeredModels = Math.max(0, merged.length - existing.length);
+      updateProviderEntry(acct.provider, { sampleModels: merged });
+    }
+    return res.json({
+      success: result.ok,
+      ...result,
+      registeredModels,
+      state: getPublicGatewaySnapshot()
+    });
+  });
+
+  // Dry-run Credential Pool Rotation Simulator
+  router.post("/rotation/simulate", (req, res) => {
+    const provider = typeof req.body?.provider === "string" ? req.body.provider : "google";
+    const validStrategies: AccountRotationStrategy[] = [
+      "round_robin",
+      "least_used",
+      "priority_failover",
+      "weighted",
+      "least_recently_used",
+      "lowest_utilization",
+      "health_based"
+    ];
+    const requestedStrategy = req.body?.strategy;
+    const strategy: AccountRotationStrategy = validStrategies.includes(requestedStrategy)
+      ? requestedStrategy
+      : "priority_failover";
+    const simulation = simulateCredentialRotation(provider, strategy);
+    return res.json({ success: true, simulation });
+  });
+
+  // Curated 218-item ALO Ecosystem Resource Hub
+  router.get("/ecosystem", (req, res) => {
+    const category = typeof req.query.category === "string" ? req.query.category : undefined;
+    const q = typeof req.query.q === "string" ? req.query.q : undefined;
+    const status = typeof req.query.status === "string" ? req.query.status : undefined;
+    return res.json({ success: true, ...listEcosystemResources({ category, q, status }) });
+  });
+
+  router.post("/ecosystem", (req, res) => {
+    const result = addCustomEcosystemResource(req.body || {});
+    if (result.ok === false) {
+      return res.status(400).json({ success: false, error: result.error });
+    }
+    appendAuditLog({
+      action: "ecosystem.add",
+      actor: "admin",
+      targetType: "gateway",
+      targetId: result.item.id,
+      summary: `Added custom ecosystem resource "${result.item.name}" (${result.item.category}).`,
+      status: "ok"
+    });
+    return res.status(201).json({ success: true, item: result.item, ...listEcosystemResources() });
+  });
+
+  router.delete("/ecosystem/:id", (req, res) => {
+    const deleted = deleteCustomEcosystemResource(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: "Custom resource not found (built-in catalog items cannot be deleted)." });
+    }
+    return res.json({ success: true, ...listEcosystemResources() });
+  });
+
+  // Active endpoint health checks, cooldowns & rate-limit backoff telemetry
+  router.get("/health/endpoints", (_req, res) => {
+    return res.json({
+      success: true,
+      ...endpointResilience.getSummary()
+    });
+  });
+
+  router.post("/health/probe", async (req, res) => {
+    const { baseUrl, apiKey, apiFormat = "openai-compatible", provider = "custom", label, timeoutMs } = req.body || {};
+    if (baseUrl && typeof baseUrl === "string") {
+      const result = await endpointResilience.probeEndpoint({
+        baseUrl,
+        apiKey: typeof apiKey === "string" ? apiKey : undefined,
+        apiFormat,
+        provider,
+        label: typeof label === "string" ? label : undefined,
+        timeoutMs: typeof timeoutMs === "number" ? timeoutMs : undefined
+      });
+      return res.json({ success: result.ok, probe: result, ...endpointResilience.getSummary() });
+    }
+    const probes = await endpointResilience.probeAllRegistered();
+    return res.json({ success: true, probes, ...endpointResilience.getSummary() });
+  });
+
+  router.post("/health/reset", (req, res) => {
+    const { key, baseUrl } = req.body || {};
+    const target = typeof baseUrl === "string" ? baseUrl : typeof key === "string" ? key : "";
+    if (!target) {
+      return res.status(400).json({ success: false, error: "baseUrl or key is required" });
+    }
+    const reset = endpointResilience.resetEndpoint(target);
+    return res.json({ success: reset, ...endpointResilience.getSummary() });
   });
 
   router.delete("/ledger", (_req, res) => {
