@@ -4260,16 +4260,38 @@ app.post("/api/chat/custom", async (req, res) => {
   }
 
   const cleanBase = String(baseUrl).trim().replace(/\/+$/, "");
+  const savedRule = endpointResilience.getFallbackRule(cleanBase);
   const allowPrivate = providerAllowsPrivate("custom", { explicitBaseUrl: cleanBase });
-  const effectiveMaxRetries = Math.min(4, Math.max(0, Number(maxRetries) || 0));
-  const baseBackoffMs = Math.min(60_000, Math.max(1_000, (Number(rateLimitBackoffSec) || 5) * 1000));
+  const effectiveMaxRetries = Math.min(
+    4,
+    Math.max(0, Number(req.body.maxRetries ?? savedRule?.maxRetries ?? maxRetries) || 0)
+  );
+  const effectiveBackoffSec = Math.min(
+    60,
+    Math.max(1, Number(req.body.rateLimitBackoffSec ?? savedRule?.rateLimitBackoffSec ?? rateLimitBackoffSec) || 5)
+  );
+  const effectiveThreshold = Math.min(
+    10,
+    Math.max(1, Number(req.body.circuitBreakerThreshold ?? savedRule?.circuitBreakerThreshold ?? circuitBreakerThreshold) || 3)
+  );
+  const effectiveAutoFallback =
+    typeof req.body.autoFallbackToCloud === "boolean"
+      ? req.body.autoFallbackToCloud
+      : savedRule?.autoFallbackToCloud ?? autoFallbackToCloud;
+  const effectiveFallbackModels = Array.from(
+    new Set([
+      ...(Array.isArray(fallbackModels) ? fallbackModels.filter((m: any) => typeof m === "string" && m.trim()) : []),
+      ...(savedRule?.fallbackModels || [])
+    ])
+  );
+  const baseBackoffMs = Math.min(60_000, Math.max(1_000, effectiveBackoffSec * 1000));
 
   endpointResilience.ensureRecord({
     baseUrl: cleanBase,
-    apiFormat,
+    apiFormat: savedRule?.apiFormat || apiFormat,
     provider: "custom",
     apiKey: typeof apiKey === "string" ? apiKey : undefined,
-    circuitBreakerThreshold: Number(circuitBreakerThreshold) || 3,
+    circuitBreakerThreshold: effectiveThreshold,
     baseBackoffMs
   });
 
@@ -4284,10 +4306,10 @@ app.post("/api/chat/custom", async (req, res) => {
   }> = [];
 
   const runCloudFallback = async (reason: string, finalMessages: any[], proxyToolCalls: any[]) => {
-    if (!autoFallbackToCloud) return null;
+    if (!effectiveAutoFallback) return null;
     const candidates = Array.from(
       new Set([
-        ...(Array.isArray(fallbackModels) ? fallbackModels.filter((m: any) => typeof m === "string" && m.trim()) : []),
+        ...effectiveFallbackModels,
         "alo-free",
         "alo-auto"
       ])

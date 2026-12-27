@@ -1,8 +1,40 @@
+import fs from "fs";
+import path from "path";
 import { outboundFetch } from "../security/outboundTransport";
 import { providerAllowsPrivate } from "../security/securityPolicy";
 import { redactSecretsInText } from "../security/redact";
 
 export type EndpointCircuitState = "healthy" | "degraded" | "open" | "half_open";
+
+export interface EndpointFallbackRule {
+  key: string;
+  label: string;
+  baseUrl: string;
+  apiFormat: "openai-compatible" | "ollama-native" | "anthropic-compatible";
+  maxRetries: number;
+  rateLimitBackoffSec: number;
+  circuitBreakerThreshold: number;
+  healthCheckIntervalSec: number;
+  autoFallbackToCloud: boolean;
+  fallbackModels: string[];
+  updatedAt: string;
+}
+
+export interface GlobalResilienceConfig {
+  activeHealthChecksEnabled: boolean;
+  healthCheckIntervalSec: number;
+  probeTimeoutMs: number;
+  circuitBreakerThreshold: number;
+  baseBackoffMs: number;
+  maxBackoffMs: number;
+  rateLimitBaseBackoffMs: number;
+  jitterMode: "equal" | "full" | "none";
+  halfOpenSuccessRequired: number;
+  updatedAt: string;
+}
+
+const RULES_FILE = path.join(process.cwd(), "tmp", "endpoint_fallback_rules.json");
+const GLOBAL_CONFIG_FILE = path.join(process.cwd(), "tmp", "health_backoff_config.json");
 
 export interface EndpointHealthRecord {
   key: string;
@@ -84,18 +116,22 @@ export function parseRetryAfterMs(headerVal: string | null | undefined): number 
  * Exponential backoff with equal jitter. Honors upstream Retry-After when larger
  * than a short floor so rate-limited GPU/cloud endpoints recover smoothly without thundering herd.
  */
-export function computeBackoffMs(opts: BackoffOptions): number {
+export function computeBackoffMs(
+  opts: BackoffOptions & { jitterMode?: "equal" | "full" | "none" }
+): number {
   const baseMs = Math.max(500, opts.baseMs ?? DEFAULT_BASE_BACKOFF_MS);
   const maxMs = Math.max(baseMs, opts.maxMs ?? DEFAULT_MAX_BACKOFF_MS);
   const attempt = Math.max(1, opts.attempt);
+  const jitterMode = opts.jitterMode || "equal";
 
   if (typeof opts.retryAfterMs === "number" && Number.isFinite(opts.retryAfterMs) && opts.retryAfterMs > 0) {
-    // Add modest jitter (0-15%) to spread retries across clients
-    const jitter = Math.round(opts.retryAfterMs * Math.random() * 0.15);
+    const jitter = jitterMode === "none" ? 0 : Math.round(opts.retryAfterMs * Math.random() * 0.15);
     return Math.min(maxMs, Math.round(opts.retryAfterMs + jitter));
   }
 
   const expCap = Math.min(maxMs, baseMs * Math.pow(2, Math.min(attempt - 1, 8)));
+  if (jitterMode === "none") return Math.min(maxMs, Math.round(expCap));
+  if (jitterMode === "full") return Math.min(maxMs, Math.max(500, Math.round(Math.random() * expCap)));
   const half = expCap * 0.5;
   return Math.min(maxMs, Math.round(half + Math.random() * half));
 }
@@ -135,8 +171,206 @@ export function isRetryableStatus(status: number): boolean {
 class EndpointResilienceManager {
   private endpoints = new Map<string, EndpointHealthRecord>();
   private apiKeys = new Map<string, string>();
+  private rules = new Map<string, EndpointFallbackRule>();
   private monitorTimer: ReturnType<typeof setInterval> | null = null;
   private isSweeping = false;
+  private globalConfig: GlobalResilienceConfig = {
+    activeHealthChecksEnabled: true,
+    healthCheckIntervalSec: 60,
+    probeTimeoutMs: 5000,
+    circuitBreakerThreshold: DEFAULT_THRESHOLD,
+    baseBackoffMs: DEFAULT_BASE_BACKOFF_MS,
+    maxBackoffMs: DEFAULT_MAX_BACKOFF_MS,
+    rateLimitBaseBackoffMs: 15_000,
+    jitterMode: "equal",
+    halfOpenSuccessRequired: HALF_OPEN_SUCCESS_REQUIRED,
+    updatedAt: new Date().toISOString()
+  };
+
+  constructor() {
+    this.loadGlobalConfig();
+    this.loadRules();
+  }
+
+  private loadGlobalConfig(): void {
+    try {
+      if (!fs.existsSync(GLOBAL_CONFIG_FILE)) return;
+      const raw = JSON.parse(fs.readFileSync(GLOBAL_CONFIG_FILE, "utf8"));
+      if (raw && typeof raw === "object") {
+        this.globalConfig = this.sanitizeGlobalConfig(raw);
+      }
+    } catch {
+      // Keep default config
+    }
+  }
+
+  private sanitizeGlobalConfig(input: Partial<GlobalResilienceConfig>): GlobalResilienceConfig {
+    const cur = this.globalConfig;
+    const clamp = (v: unknown, min: number, max: number, fb: number) =>
+      typeof v === "number" && Number.isFinite(v)
+        ? Math.min(max, Math.max(min, Math.round(v)))
+        : fb;
+    const baseBackoffMs = clamp(input.baseBackoffMs, 500, 60_000, cur.baseBackoffMs);
+    const maxBackoffMs = Math.max(baseBackoffMs, clamp(input.maxBackoffMs, 5_000, 600_000, cur.maxBackoffMs));
+    return {
+      activeHealthChecksEnabled:
+        typeof input.activeHealthChecksEnabled === "boolean"
+          ? input.activeHealthChecksEnabled
+          : cur.activeHealthChecksEnabled,
+      healthCheckIntervalSec: clamp(input.healthCheckIntervalSec, 15, 600, cur.healthCheckIntervalSec),
+      probeTimeoutMs: clamp(input.probeTimeoutMs, 1_500, 20_000, cur.probeTimeoutMs),
+      circuitBreakerThreshold: clamp(input.circuitBreakerThreshold, 1, 10, cur.circuitBreakerThreshold),
+      baseBackoffMs,
+      maxBackoffMs,
+      rateLimitBaseBackoffMs: clamp(input.rateLimitBaseBackoffMs, 1_000, 120_000, cur.rateLimitBaseBackoffMs),
+      jitterMode:
+        input.jitterMode === "full" || input.jitterMode === "none" ? input.jitterMode : "equal",
+      halfOpenSuccessRequired: clamp(input.halfOpenSuccessRequired, 1, 5, cur.halfOpenSuccessRequired),
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  public getGlobalConfig(): GlobalResilienceConfig {
+    return { ...this.globalConfig };
+  }
+
+  public updateGlobalConfig(patch: Partial<GlobalResilienceConfig>): GlobalResilienceConfig {
+    this.globalConfig = this.sanitizeGlobalConfig(patch);
+    try {
+      const dir = path.dirname(GLOBAL_CONFIG_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${GLOBAL_CONFIG_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.globalConfig, null, 2), "utf8");
+      fs.renameSync(tmp, GLOBAL_CONFIG_FILE);
+    } catch {
+      // Non-fatal
+    }
+    // Apply updated thresholds to existing endpoints
+    for (const rec of this.endpoints.values()) {
+      rec.circuitBreakerThreshold = this.globalConfig.circuitBreakerThreshold;
+      rec.baseBackoffMs = this.globalConfig.baseBackoffMs;
+      rec.maxBackoffMs = this.globalConfig.maxBackoffMs;
+    }
+    // Restart background monitor cleanly to honor new interval / enabled toggle
+    this.stopBackgroundMonitor();
+    if (this.globalConfig.activeHealthChecksEnabled) {
+      this.startBackgroundMonitor(this.globalConfig.healthCheckIntervalSec * 1000);
+    }
+    return this.getGlobalConfig();
+  }
+
+  private loadRules(): void {
+    try {
+      if (!fs.existsSync(RULES_FILE)) return;
+      const raw = JSON.parse(fs.readFileSync(RULES_FILE, "utf8"));
+      if (!Array.isArray(raw)) return;
+      for (const item of raw) {
+        if (item?.baseUrl && typeof item.baseUrl === "string") {
+          const key = normalizeEndpointKey(item.baseUrl);
+          const rule: EndpointFallbackRule = {
+            key,
+            label: String(item.label || key),
+            baseUrl: item.baseUrl.trim(),
+            apiFormat:
+              item.apiFormat === "ollama-native" || item.apiFormat === "anthropic-compatible"
+                ? item.apiFormat
+                : "openai-compatible",
+            maxRetries: Math.min(4, Math.max(0, Number(item.maxRetries ?? 2))),
+            rateLimitBackoffSec: Math.min(60, Math.max(1, Number(item.rateLimitBackoffSec ?? 5))),
+            circuitBreakerThreshold: Math.min(10, Math.max(1, Number(item.circuitBreakerThreshold ?? 3))),
+            healthCheckIntervalSec: Math.min(600, Math.max(15, Number(item.healthCheckIntervalSec ?? 60))),
+            autoFallbackToCloud: item.autoFallbackToCloud !== false,
+            fallbackModels: Array.isArray(item.fallbackModels)
+              ? item.fallbackModels.filter((m: any) => typeof m === "string" && m.trim()).map((m: string) => m.trim())
+              : [],
+            updatedAt: String(item.updatedAt || new Date().toISOString())
+          };
+          this.rules.set(key, rule);
+          this.ensureRecord({
+            baseUrl: rule.baseUrl,
+            label: rule.label,
+            apiFormat: rule.apiFormat,
+            provider: "custom",
+            circuitBreakerThreshold: rule.circuitBreakerThreshold,
+            baseBackoffMs: rule.rateLimitBackoffSec * 1000
+          });
+        }
+      }
+    } catch {
+      // Ignore corrupt rule cache
+    }
+  }
+
+  private persistRules(): void {
+    try {
+      const dir = path.dirname(RULES_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${RULES_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(Array.from(this.rules.values()), null, 2), "utf8");
+      fs.renameSync(tmp, RULES_FILE);
+    } catch {
+      // Non-fatal persistence failure
+    }
+  }
+
+  public listFallbackRules(): EndpointFallbackRule[] {
+    return Array.from(this.rules.values());
+  }
+
+  public getFallbackRule(baseUrl: string): EndpointFallbackRule | undefined {
+    return this.rules.get(normalizeEndpointKey(baseUrl));
+  }
+
+  public upsertFallbackRule(input: {
+    baseUrl: string;
+    label?: string;
+    apiFormat?: "openai-compatible" | "ollama-native" | "anthropic-compatible";
+    maxRetries?: number;
+    rateLimitBackoffSec?: number;
+    circuitBreakerThreshold?: number;
+    healthCheckIntervalSec?: number;
+    autoFallbackToCloud?: boolean;
+    fallbackModels?: string[];
+  }): EndpointFallbackRule {
+    const cleanUrl = input.baseUrl.trim();
+    const key = normalizeEndpointKey(cleanUrl);
+    const rule: EndpointFallbackRule = {
+      key,
+      label: (input.label || key).trim(),
+      baseUrl: cleanUrl,
+      apiFormat:
+        input.apiFormat === "ollama-native" || input.apiFormat === "anthropic-compatible"
+          ? input.apiFormat
+          : "openai-compatible",
+      maxRetries: Math.min(4, Math.max(0, Number(input.maxRetries ?? 2))),
+      rateLimitBackoffSec: Math.min(60, Math.max(1, Number(input.rateLimitBackoffSec ?? 5))),
+      circuitBreakerThreshold: Math.min(10, Math.max(1, Number(input.circuitBreakerThreshold ?? 3))),
+      healthCheckIntervalSec: Math.min(600, Math.max(15, Number(input.healthCheckIntervalSec ?? 60))),
+      autoFallbackToCloud: input.autoFallbackToCloud !== false,
+      fallbackModels: Array.isArray(input.fallbackModels)
+        ? Array.from(new Set(input.fallbackModels.filter((m) => typeof m === "string" && m.trim()).map((m) => m.trim())))
+        : [],
+      updatedAt: new Date().toISOString()
+    };
+    this.rules.set(key, rule);
+    this.ensureRecord({
+      baseUrl: rule.baseUrl,
+      label: rule.label,
+      apiFormat: rule.apiFormat,
+      provider: "custom",
+      circuitBreakerThreshold: rule.circuitBreakerThreshold,
+      baseBackoffMs: rule.rateLimitBackoffSec * 1000
+    });
+    this.persistRules();
+    return rule;
+  }
+
+  public deleteFallbackRule(baseUrlOrKey: string): boolean {
+    const key = normalizeEndpointKey(baseUrlOrKey);
+    const deleted = this.rules.delete(key) || this.rules.delete(baseUrlOrKey);
+    if (deleted) this.persistRules();
+    return deleted;
+  }
 
   public ensureRecord(params: {
     baseUrl: string;
@@ -507,7 +741,9 @@ class EndpointResilienceManager {
       open: records.filter((r) => r.state === "open").length,
       halfOpen: records.filter((r) => r.state === "half_open").length,
       totalRateLimitHits: records.reduce((s, r) => s + r.rateLimitHits, 0),
-      endpoints: records
+      endpoints: records,
+      fallbackRules: this.listFallbackRules(),
+      globalConfig: this.getGlobalConfig()
     };
   }
 }

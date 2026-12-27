@@ -29,6 +29,7 @@ import {
   resolvePersistentDataDir
 } from "./providerRegistry";
 import { computeBackoffMs } from "./endpointResilience";
+import { keyRotationBalancer } from "./keyRotationBalancer";
 
 export const CANONICAL_ALO_BASE_URL = "https://api.alolabs.net/v1";
 
@@ -1231,6 +1232,7 @@ export function resetAccountCooldown(id: string): boolean {
   store.accounts[idx].lastError = undefined;
   store.accounts[idx].isActive = true;
   store.accounts[idx].needsReauth = false;
+  keyRotationBalancer.clearCooldown(id);
   saveGatewayStore(store);
 
   appendAuditLog({
@@ -1377,68 +1379,12 @@ export function getCandidateAccountsForProvider(
     if (a.needsReauth) return false;
     if (a.expiresAt && new Date(a.expiresAt).getTime() <= now) return false;
     if (a.cooldownUntil && a.cooldownUntil > now) return false;
+    if (keyRotationBalancer.isInCooldown(a.id)) return false;
     if (a.usedTokensToday >= a.dailyTokenQuota) return false;
     return true;
   });
 
-  if (pinnedAccountId) {
-    const pinned = eligible.filter((a) => a.id === pinnedAccountId);
-    const others = eligible.filter((a) => a.id !== pinnedAccountId);
-    eligible = [...pinned, ...others];
-  } else if (strategy === "least_used") {
-    eligible.sort((a, b) => a.usedTokensToday - b.usedTokensToday || a.priority - b.priority);
-  } else if (strategy === "priority_failover") {
-    eligible.sort((a, b) => a.priority - b.priority || a.consecutiveErrors - b.consecutiveErrors);
-  } else if (strategy === "weighted") {
-    eligible.sort((a, b) => {
-      const scoreA = (a.weight || 100) / (a.requestsToday + 1);
-      const scoreB = (b.weight || 100) / (b.requestsToday + 1);
-      return scoreB - scoreA;
-    });
-  } else if (strategy === "least_recently_used") {
-    eligible.sort((a, b) => {
-      const ta = a.lastUsedAt ? new Date(a.lastUsedAt).getTime() : 0;
-      const tb = b.lastUsedAt ? new Date(b.lastUsedAt).getTime() : 0;
-      return ta - tb || a.priority - b.priority;
-    });
-  } else if (strategy === "lowest_utilization") {
-    eligible.sort((a, b) => {
-      const ua = a.dailyTokenQuota > 0 ? a.usedTokensToday / a.dailyTokenQuota : 1;
-      const ub = b.dailyTokenQuota > 0 ? b.usedTokensToday / b.dailyTokenQuota : 1;
-      return ua - ub || a.priority - b.priority;
-    });
-  } else if (strategy === "health_based") {
-    const rank = (h?: AccountHealthStatus) =>
-      h === "healthy" ? 0 : h === "unverified" ? 1 : h === "degraded" ? 2 : 3;
-    eligible.sort(
-      (a, b) =>
-        rank(a.healthStatus) - rank(b.healthStatus) ||
-        a.consecutiveErrors - b.consecutiveErrors ||
-        a.priority - b.priority
-    );
-  } else {
-    eligible.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
-    if (eligible.length > 1) {
-      const idx = (roundRobinCursor.get(normalizedProvider) || 0) % eligible.length;
-      roundRobinCursor.set(normalizedProvider, idx + 1);
-      eligible = [...eligible.slice(idx), ...eligible.slice(0, idx)];
-    }
-  }
-
-  const results: Array<{ account?: ProviderAccount; apiKey: string; baseUrl?: string }> = eligible.map(
-    (rec) => {
-      const { encryptedSecret, ...pub } = rec;
-      const secret = decryptSecret(encryptedSecret);
-      return {
-        account: pub,
-        apiKey: secret,
-        baseUrl: rec.baseUrl || spec?.defaultBaseUrl
-      };
-    }
-  );
-
-  // Fallback to server environment variable only if NO explicit pool accounts exist for this provider
-  // (or if they don't already cover that env key) AND the provider is enabled.
+  // Also check ENV key pool (so ENV keys rotate & honor cooldowns just like DB accounts)
   const envMap: Record<string, string | undefined> = {
     openai: process.env.OPENAI_API_KEY,
     anthropic: process.env.ANTHROPIC_API_KEY,
@@ -1455,32 +1401,123 @@ export function getCandidateAccountsForProvider(
     cerebras: process.env.CEREBRAS_API_KEY
   };
 
-  const envKey = envMap[normalizedProvider];
-  if (envKey && envKey.trim() && !results.some((r) => r.apiKey === envKey.trim())) {
-    results.push({
-      account: {
-        id: `env-${normalizedProvider}`,
-        provider: normalizedProvider,
-        label: `Server ENV (${normalizedProvider.toUpperCase()})`,
-        authType: "api_key",
-        keyPreview: maskKey(envKey),
-        baseUrl: normalizedProvider === "google" ? undefined : spec?.defaultBaseUrl,
-        priority: 99,
-        weight: 50,
-        rpmLimit: 60,
-        dailyTokenQuota: 2000000,
-        usedTokensToday: 0,
-        requestsToday: 0,
-        successCount: 0,
-        errorCount: 0,
-        consecutiveErrors: 0,
-        healthStatus: "healthy",
-        isActive: true,
-        createdAt: new Date().toISOString()
-      },
-      apiKey: envKey.trim(),
-      baseUrl: normalizedProvider === "google" ? undefined : spec?.defaultBaseUrl
-    });
+  const envKey = envMap[normalizedProvider]?.trim();
+  const envAccountId = `env-${normalizedProvider}`;
+  const envAlreadyPresent =
+    Boolean(envKey) &&
+    eligible.some((rec) => decryptSecret(rec.encryptedSecret) === envKey);
+  const envCoolingDown = Boolean(envKey) && keyRotationBalancer.isInCooldown(envAccountId);
+
+  const envCandidate: { account: ProviderAccount; apiKey: string; baseUrl?: string } | null =
+    envKey && !envAlreadyPresent && !envCoolingDown
+      ? {
+          account: {
+            id: envAccountId,
+            provider: normalizedProvider,
+            label: `Server ENV (${normalizedProvider.toUpperCase()})`,
+            authType: "api_key",
+            keyPreview: maskKey(envKey),
+            baseUrl: normalizedProvider === "google" ? undefined : spec?.defaultBaseUrl,
+            priority: 99,
+            weight: 50,
+            rpmLimit: 60,
+            dailyTokenQuota: 2000000,
+            usedTokensToday: 0,
+            requestsToday: 0,
+            successCount: 0,
+            errorCount: 0,
+            consecutiveErrors: 0,
+            healthStatus: "healthy",
+            isActive: true,
+            createdAt: new Date().toISOString()
+          },
+          apiKey: envKey,
+          baseUrl: normalizedProvider === "google" ? undefined : spec?.defaultBaseUrl
+        }
+      : null;
+
+  if (pinnedAccountId) {
+    const pinned = eligible.filter((a) => a.id === pinnedAccountId);
+    const others = eligible.filter((a) => a.id !== pinnedAccountId);
+    eligible = [...pinned, ...others];
+  } else {
+    const rotationPolicy = keyRotationBalancer.getPolicy();
+    if (strategy === "least_used") {
+      eligible.sort((a, b) => a.usedTokensToday - b.usedTokensToday || a.priority - b.priority);
+    } else if (strategy === "priority_failover") {
+      eligible.sort((a, b) => a.priority - b.priority || a.consecutiveErrors - b.consecutiveErrors);
+    } else if (strategy === "weighted") {
+      eligible.sort((a, b) => {
+        const scoreA = (a.weight || 100) / (a.requestsToday + 1);
+        const scoreB = (b.weight || 100) / (b.requestsToday + 1);
+        return scoreB - scoreA;
+      });
+    } else if (strategy === "least_recently_used") {
+      eligible.sort((a, b) => {
+        const ta = a.lastUsedAt ? new Date(a.lastUsedAt).getTime() : 0;
+        const tb = b.lastUsedAt ? new Date(b.lastUsedAt).getTime() : 0;
+        return ta - tb || a.priority - b.priority;
+      });
+    } else if (strategy === "lowest_utilization") {
+      eligible.sort((a, b) => {
+        const ua = a.dailyTokenQuota > 0 ? a.usedTokensToday / a.dailyTokenQuota : 1;
+        const ub = b.dailyTokenQuota > 0 ? b.usedTokensToday / b.dailyTokenQuota : 1;
+        return ua - ub || a.priority - b.priority;
+      });
+    } else if (strategy === "health_based") {
+      const rank = (h?: AccountHealthStatus) =>
+        h === "healthy" ? 0 : h === "unverified" ? 1 : h === "degraded" ? 2 : 3;
+      eligible.sort(
+        (a, b) =>
+          rank(a.healthStatus) - rank(b.healthStatus) ||
+          a.consecutiveErrors - b.consecutiveErrors ||
+          a.priority - b.priority
+      );
+    } else {
+      eligible.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+      if (eligible.length > 1) {
+        const idx = (roundRobinCursor.get(normalizedProvider) || 0) % eligible.length;
+        roundRobinCursor.set(normalizedProvider, idx + 1);
+        eligible = [...eligible.slice(idx), ...eligible.slice(0, idx)];
+      }
+    }
+
+    // Apply automatic RPM-headroom & health-weighted ordering so saturated keys rotate out first
+    if (rotationPolicy.enabled && rotationPolicy.rotateKeysOn429 && eligible.length > 1) {
+      eligible = keyRotationBalancer.orderKeyCandidates(normalizedProvider, eligible);
+    }
+  }
+
+  const results: Array<{ account?: ProviderAccount; apiKey: string; baseUrl?: string }> = eligible.map(
+    (rec) => {
+      const { encryptedSecret, ...pub } = rec;
+      const secret = decryptSecret(encryptedSecret);
+      return {
+        account: pub,
+        apiKey: secret,
+        baseUrl: rec.baseUrl || spec?.defaultBaseUrl
+      };
+    }
+  );
+
+  // Add ENV key into candidate pool so fallback rotates smoothly when DB keys saturate or rate-limit
+  if (envCandidate) {
+    results.push(envCandidate);
+  }
+
+  // Final pass: if policy respects RPM limits and some candidates still have headroom, place saturated keys last
+  const policy = keyRotationBalancer.getPolicy();
+  if (policy.enabled && policy.respectRpmLimits && results.length > 1 && !pinnedAccountId) {
+    const withHeadroom = results.filter(
+      (r) =>
+        !r.account ||
+        (!keyRotationBalancer.isRpmSaturated(r.account.id, r.account.rpmLimit || 60) &&
+          r.account.providerQuota?.rpmRemaining !== 0)
+    );
+    const saturated = results.filter((r) => !withHeadroom.includes(r));
+    if (withHeadroom.length > 0 && saturated.length > 0) {
+      return [...withHeadroom, ...saturated];
+    }
   }
 
   return results;
@@ -1488,19 +1525,42 @@ export function getCandidateAccountsForProvider(
 
 export function recordAccountOutcome(params: {
   accountId?: string;
+  provider?: string;
+  label?: string;
+  rpmLimit?: number;
   success: boolean;
   tokensUsed: number;
+  latencyMs?: number;
   statusCode?: number;
   errorMsg?: string;
   retryAfterMs?: number;
   rateLimitQuota?: Partial<ConfirmedProviderQuota>;
-}) {
-  if (!params.accountId || params.accountId.startsWith("env-") || params.accountId.startsWith("keyless-")) {
-    return;
+}): { backoffMs?: number } {
+  if (!params.accountId || params.accountId.startsWith("keyless-")) {
+    return {};
   }
+
+  // Track ALL keys (including server ENV keys) inside the live RPM/cooldown balancer
+  const balancerRes = keyRotationBalancer.recordKeyOutcome({
+    accountId: params.accountId,
+    provider: params.provider || params.accountId.replace(/^env-/, "") || "unknown",
+    label: params.label,
+    rpmLimit: params.rpmLimit,
+    success: params.success,
+    latencyMs: params.latencyMs,
+    statusCode: params.statusCode,
+    errorMsg: params.errorMsg,
+    retryAfterMs: params.retryAfterMs,
+    rateLimitQuota: params.rateLimitQuota
+  });
+
+  if (params.accountId.startsWith("env-")) {
+    return balancerRes;
+  }
+
   const store = loadGatewayStore();
   const idx = store.accounts.findIndex((a) => a.id === params.accountId);
-  if (idx < 0) return;
+  if (idx < 0) return balancerRes;
 
   const acct = store.accounts[idx];
   acct.requestsToday += 1;
@@ -1534,19 +1594,22 @@ export function recordAccountOutcome(params: {
       acct.consecutiveErrors >= 2
     ) {
       acct.healthStatus = "degraded";
-      const baseMs = params.statusCode === 429 ? 15_000 : 10_000;
-      const backoffMs = computeBackoffMs({
-        attempt: acct.consecutiveErrors,
-        baseMs,
-        maxMs: 300_000,
-        retryAfterMs: params.retryAfterMs
-      });
+      const baseMs = params.statusCode === 429 ? 15_000 : params.statusCode === 402 ? 60_000 : 10_000;
+      const backoffMs =
+        balancerRes.backoffMs ??
+        computeBackoffMs({
+          attempt: acct.consecutiveErrors,
+          baseMs,
+          maxMs: 300_000,
+          retryAfterMs: params.retryAfterMs
+        });
       acct.cooldownUntil = Date.now() + backoffMs;
     } else {
       acct.healthStatus = "degraded";
     }
   }
   saveGatewayStore(store);
+  return balancerRes;
 }
 
 export function recordQuotaLedgerEntry(entry: QuotaLedgerEntry) {

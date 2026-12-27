@@ -56,6 +56,10 @@ import { getApiKeys } from "../lib/encryption";
 import GatewayAlertsMetricsTab from "./gateway/GatewayAlertsMetricsTab";
 import GatewayEcosystemTab from "./gateway/GatewayEcosystemTab";
 import GatewayPlatformTab from "./gateway/GatewayPlatformTab";
+import EndpointHealthRulesPanel from "./gateway/EndpointHealthRulesPanel";
+import KeyRotationBalancerPanel from "./gateway/KeyRotationBalancerPanel";
+import AutomatedFailoverPanel from "./gateway/AutomatedFailoverPanel";
+import SectorQuotaLoopsPanel from "./gateway/SectorQuotaLoopsPanel";
 
 interface UnifiedGatewayHubProps {
   customProviders?: CustomProvider[];
@@ -2833,7 +2837,10 @@ export default function UnifiedGatewayHub({
 
         {/* 7. SMART FALLBACK & LIVE PLAYGROUND */}
         {activeSection === "fallback" && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="space-y-5">
+            <AutomatedFailoverPanel gwFetch={gwFetch} onBanner={flash} />
+            <KeyRotationBalancerPanel gwFetch={gwFetch} onBanner={flash} />
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <div className="lg:col-span-6 p-5 bg-[#111116] border border-[#23232c] space-y-3">
               <h2 className="text-xs font-bold text-rose-400 uppercase tracking-widest font-mono">
                 Active Failover Chains &amp; Controlled Fallback
@@ -2940,12 +2947,14 @@ export default function UnifiedGatewayHub({
                 </div>
               )}
             </div>
+            </div>
           </div>
         )}
 
         {/* 8. FREE TIER MANAGER */}
         {activeSection === "free-tier" && (
           <div className="space-y-5">
+            <SectorQuotaLoopsPanel gwFetch={gwFetch} onBanner={flash} />
             <div className="p-5 bg-[#111116] border border-[#23232c] space-y-3">
               <h2 className="text-xs font-bold text-emerald-300 uppercase tracking-widest font-mono">
                 Authorized Free Tiers &amp; Local GPU Providers
@@ -3134,6 +3143,8 @@ export default function UnifiedGatewayHub({
         {/* 11. HEALTH MONITORING */}
         {activeSection === "health" && (
           <div className="space-y-5">
+            <AutomatedFailoverPanel gwFetch={gwFetch} onBanner={flash} />
+            <EndpointHealthRulesPanel gwFetch={gwFetch} onBanner={flash} />
             <div className="p-5 bg-[#111116] border border-[#23232c] space-y-3">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-bold text-rose-400 uppercase tracking-widest font-mono">

@@ -618,6 +618,7 @@ export interface AttemptTrace {
   statusCode?: number;
   detail?: string;
   latencyMs: number;
+  isBackup?: boolean;
 }
 
 export interface QuotaLedgerEntry {

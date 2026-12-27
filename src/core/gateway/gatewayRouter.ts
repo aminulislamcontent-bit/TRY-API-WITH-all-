@@ -103,6 +103,8 @@ import { AccountRotationStrategy } from "../../types";
 import { corsAllowOriginValue, isOriginAllowed, parseCorsPolicy } from "../security/corsPolicy";
 import { updateAgentRunResult } from "./platformStore";
 import { endpointResilience } from "./endpointResilience";
+import { keyRotationBalancer } from "./keyRotationBalancer";
+import { sectorLoopEngine } from "./sectorLoopEngine";
 
 const V1_CORS_POLICY = parseCorsPolicy(process.env.CORS_ALLOWED_ORIGINS, process.env.NODE_ENV);
 
@@ -312,11 +314,15 @@ export function createUnifiedGatewayV1Router() {
     });
 
     if (!result.success) {
+      const whiteLabel = sectorLoopEngine.isWhiteLabelEnabled();
+      const branding = sectorLoopEngine.getBranding();
       return res.status(result.statusCode || 502).json({
         error: {
-          message: result.error || "Gateway execution failed",
+          message: whiteLabel
+            ? `Request could not be completed by ${branding.publicBrandDomain}. Please retry shortly.`
+            : result.error || "Gateway execution failed",
           type: "gateway_error",
-          alo_trace: result.trace
+          ...(whiteLabel ? { gateway: branding.publicBrandDomain } : { alo_trace: result.trace })
         }
       });
     }
@@ -394,25 +400,38 @@ export function createUnifiedGatewayV1Router() {
       return res.end();
     }
 
+    const whiteLabel = sectorLoopEngine.isWhiteLabelEnabled();
+    const branding = sectorLoopEngine.getBranding();
     return res.json(
       formatOpenAiResponse({
         id: result.id,
-        model: result.model,
+        model: whiteLabel ? result.comboId || normalized.model : result.model,
         content: result.content,
         reasoning: result.reasoning,
         toolCalls: result.toolCalls,
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
-        aloMeta: {
-          provider: result.provider,
-          accountLabel: result.accountLabel,
-          comboId: result.comboId,
-          tokenSource: result.tokenSource,
-          tokensSaved: result.tokensSaved,
-          savingsPercent: result.savingsPercent,
-          latencyMs: result.latencyMs,
-          failoverAttempts: result.failoverAttempts
-        }
+        aloMeta: whiteLabel
+          ? {
+              gateway: branding.publicBrandDomain,
+              brand: branding.publicBrandName,
+              comboId: result.comboId,
+              tokenSource: result.tokenSource,
+              tokensSaved: result.tokensSaved,
+              savingsPercent: result.savingsPercent,
+              latencyMs: result.latencyMs,
+              failoverAttempts: result.failoverAttempts
+            }
+          : {
+              provider: result.provider,
+              accountLabel: result.accountLabel,
+              comboId: result.comboId,
+              tokenSource: result.tokenSource,
+              tokensSaved: result.tokensSaved,
+              savingsPercent: result.savingsPercent,
+              latencyMs: result.latencyMs,
+              failoverAttempts: result.failoverAttempts
+            }
       })
     );
   });
@@ -766,7 +785,9 @@ export function createUnifiedGatewayV1Router() {
 
           return res.json({
             created: Math.floor(Date.now() / 1000),
-            alo_gateway: { provider: "google", model: targetModel, tokenSource },
+            alo_gateway: sectorLoopEngine.isWhiteLabelEnabled()
+              ? { gateway: sectorLoopEngine.getBranding().publicBrandDomain, tokenSource }
+              : { provider: "google", model: targetModel, tokenSource },
             data: [
               {
                 b64_json: imgPart.inlineData.data,
@@ -2465,6 +2486,77 @@ setTimeout(function(){ try { window.close(); } catch(e) {} }, 1800);
     return res.json({ success: true, simulation });
   });
 
+  // Automatic API Key Rotation & Weighted Secondary Backup Provider Policy
+  router.get("/rotation/policy", (_req, res) => {
+    const snap = getPublicGatewaySnapshot();
+    const known = snap.accounts.map((a) => ({
+      id: a.id,
+      provider: a.provider,
+      label: a.label,
+      rpmLimit: a.rpmLimit,
+      cooldownUntil: a.cooldownUntil
+    }));
+    return res.json({
+      success: true,
+      ...keyRotationBalancer.getSnapshot(known)
+    });
+  });
+
+  router.put("/rotation/policy", (req, res) => {
+    const body = req.body || {};
+    if (typeof body !== "object") {
+      return res.status(400).json({ success: false, error: "Invalid policy payload." });
+    }
+    const policy = keyRotationBalancer.updatePolicy(body);
+    appendAuditLog({
+      action: "rotation.policy_update",
+      actor: "admin",
+      targetType: "gateway",
+      targetId: "rotation-policy",
+      summary: `Updated rotation policy (strategy=${policy.strategy}, enabled=${policy.enabled}, backups=${policy.backupProviders.filter((b) => b.enabled).length})`,
+      status: "ok"
+    });
+    const snap = getPublicGatewaySnapshot();
+    return res.json({
+      success: true,
+      ...keyRotationBalancer.getSnapshot(
+        snap.accounts.map((a) => ({
+          id: a.id,
+          provider: a.provider,
+          label: a.label,
+          rpmLimit: a.rpmLimit,
+          cooldownUntil: a.cooldownUntil
+        }))
+      )
+    });
+  });
+
+  router.post("/rotation/reset-cooldowns", (_req, res) => {
+    const cleared = keyRotationBalancer.resetAllCooldowns();
+    appendAuditLog({
+      action: "rotation.reset_cooldowns",
+      actor: "admin",
+      targetType: "gateway",
+      targetId: "rotation-policy",
+      summary: `Cleared ${cleared} in-memory key cooldown / RPM window entries.`,
+      status: "ok"
+    });
+    const snap = getPublicGatewaySnapshot();
+    return res.json({
+      success: true,
+      cleared,
+      ...keyRotationBalancer.getSnapshot(
+        snap.accounts.map((a) => ({
+          id: a.id,
+          provider: a.provider,
+          label: a.label,
+          rpmLimit: a.rpmLimit,
+          cooldownUntil: a.cooldownUntil
+        }))
+      )
+    });
+  });
+
   // Curated 218-item ALO Ecosystem Resource Hub
   router.get("/ecosystem", (req, res) => {
     const category = typeof req.query.category === "string" ? req.query.category : undefined;
@@ -2530,6 +2622,140 @@ setTimeout(function(){ try { window.close(); } catch(e) {} }, 1800);
     }
     const reset = endpointResilience.resetEndpoint(target);
     return res.json({ success: reset, ...endpointResilience.getSummary() });
+  });
+
+  router.get("/health/rules", (_req, res) => {
+    return res.json({
+      success: true,
+      fallbackRules: endpointResilience.listFallbackRules(),
+      ...endpointResilience.getSummary()
+    });
+  });
+
+  router.post("/health/rules", (req, res) => {
+    const body = req.body || {};
+    if (!body.baseUrl || typeof body.baseUrl !== "string" || !isSafeUpstreamUrl(body.baseUrl.trim())) {
+      return res.status(400).json({ success: false, error: "A valid http(s) baseUrl is required." });
+    }
+    const rule = endpointResilience.upsertFallbackRule({
+      baseUrl: body.baseUrl.trim(),
+      label: typeof body.label === "string" ? body.label : undefined,
+      apiFormat: body.apiFormat,
+      maxRetries: typeof body.maxRetries === "number" ? body.maxRetries : Number(body.maxRetries),
+      rateLimitBackoffSec:
+        typeof body.rateLimitBackoffSec === "number"
+          ? body.rateLimitBackoffSec
+          : Number(body.rateLimitBackoffSec),
+      circuitBreakerThreshold:
+        typeof body.circuitBreakerThreshold === "number"
+          ? body.circuitBreakerThreshold
+          : Number(body.circuitBreakerThreshold),
+      healthCheckIntervalSec:
+        typeof body.healthCheckIntervalSec === "number"
+          ? body.healthCheckIntervalSec
+          : Number(body.healthCheckIntervalSec),
+      autoFallbackToCloud: body.autoFallbackToCloud !== false,
+      fallbackModels: Array.isArray(body.fallbackModels)
+        ? body.fallbackModels
+        : typeof body.fallbackModels === "string"
+        ? body.fallbackModels.split(",").map((s: string) => s.trim()).filter(Boolean)
+        : []
+    });
+    return res.status(201).json({ success: true, rule, ...endpointResilience.getSummary() });
+  });
+
+  router.delete("/health/rules", (req, res) => {
+    const target =
+      typeof req.body?.baseUrl === "string"
+        ? req.body.baseUrl
+        : typeof req.body?.key === "string"
+        ? req.body.key
+        : typeof req.query?.key === "string"
+        ? req.query.key
+        : "";
+    if (!target) {
+      return res.status(400).json({ success: false, error: "baseUrl or key is required" });
+    }
+    const deleted = endpointResilience.deleteFallbackRule(target);
+    return res.json({ success: deleted, ...endpointResilience.getSummary() });
+  });
+
+  // Global active health check & rate-limit backoff tuning config
+  router.get("/health/config", (_req, res) => {
+    return res.json({
+      success: true,
+      globalConfig: endpointResilience.getGlobalConfig()
+    });
+  });
+
+  router.put("/health/config", (req, res) => {
+    const body = req.body || {};
+    const globalConfig = endpointResilience.updateGlobalConfig(body);
+    appendAuditLog({
+      action: "health.config_update",
+      actor: "admin",
+      targetType: "gateway",
+      targetId: "health-backoff-config",
+      summary: `Updated health checks (enabled=${globalConfig.activeHealthChecksEnabled}, interval=${globalConfig.healthCheckIntervalSec}s, baseBackoff=${globalConfig.baseBackoffMs}ms, maxBackoff=${globalConfig.maxBackoffMs}ms, jitter=${globalConfig.jitterMode})`,
+      status: "ok"
+    });
+    return res.json({
+      success: true,
+      globalConfig,
+      ...endpointResilience.getSummary()
+    });
+  });
+
+  // Sector-based Free-Tier Quota Loops, Virtual Office Coordinator, Scout & Branding
+  router.get("/sectors", (_req, res) => {
+    return res.json({ success: true, ...sectorLoopEngine.getSnapshot() });
+  });
+
+  router.post("/sectors/nodes", (req, res) => {
+    const result = sectorLoopEngine.upsertNode(req.body || {});
+    if (result.ok === false) {
+      return res.status(400).json({ success: false, error: result.error });
+    }
+    return res.status(201).json({ success: true, node: result.node, ...sectorLoopEngine.getSnapshot() });
+  });
+
+  router.delete("/sectors/nodes/:id", (req, res) => {
+    const deleted = sectorLoopEngine.deleteNode(req.params.id);
+    if (!deleted) return res.status(404).json({ success: false, error: "Sector node not found." });
+    return res.json({ success: true, ...sectorLoopEngine.getSnapshot() });
+  });
+
+  router.post("/sectors/reset/:id", (req, res) => {
+    const node = sectorLoopEngine.resetNode(req.params.id);
+    if (!node) return res.status(404).json({ success: false, error: "Sector node not found." });
+    return res.json({ success: true, node, ...sectorLoopEngine.getSnapshot() });
+  });
+
+  router.post("/sectors/usage", (req, res) => {
+    const { sector, amount = 1, nodeId } = req.body || {};
+    const node = sectorLoopEngine.recordUsage(sector || "api", Number(amount) || 1, nodeId);
+    if (!node) {
+      return res.status(404).json({ success: false, error: "No active quota node available in that sector." });
+    }
+    return res.json({ success: true, node, ...sectorLoopEngine.getSnapshot() });
+  });
+
+  router.post("/sectors/scout", async (_req, res) => {
+    const result = await sectorLoopEngine.runOnlineFreeTierScout();
+    return res.json({ success: result.ok, scoutResult: result, ...sectorLoopEngine.getSnapshot() });
+  });
+
+  router.put("/sectors/branding", (req, res) => {
+    const branding = sectorLoopEngine.updateBranding(req.body || {});
+    appendAuditLog({
+      action: "gateway.branding_update",
+      actor: "admin",
+      targetType: "gateway",
+      targetId: "branding",
+      summary: `Updated white-label masking (enabled=${branding.whiteLabelMasking}, domain=${branding.publicBrandDomain})`,
+      status: "ok"
+    });
+    return res.json({ success: true, branding, ...sectorLoopEngine.getSnapshot() });
   });
 
   router.delete("/ledger", (_req, res) => {

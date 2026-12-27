@@ -28,6 +28,7 @@ import {
 import { outboundFetch } from "../security/outboundTransport";
 import { providerAllowsPrivate } from "../security/securityPolicy";
 import { endpointResilience, parseRetryAfterMs } from "./endpointResilience";
+import { keyRotationBalancer, type RotationEvent } from "./keyRotationBalancer";
 import type { UnifiedToolCall, UnifiedToolDefinition } from "./translator";
 
 export interface GatewayExecutionRequest {
@@ -65,6 +66,8 @@ export interface GatewayExecutionResponse {
   estimatedCostUsd: number;
   savedCostUsd: number;
   failoverAttempts: number;
+  rotationApplied?: boolean;
+  backupEndpointUsed?: boolean;
   trace: AttemptTrace[];
   error?: string;
   statusCode?: number;
@@ -893,14 +896,71 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
 
   const compressed = applyGatewayCompression(req.messages, compressionMode, loopGuard);
 
-  const targets = matchedCombo
-    ? matchedCombo.targets.filter((t) => matchedCombo.allowPaidFallback || t.tier === "free")
-    : [{ ...inferProviderFromModel(req.model), tier: "free" as const }];
+  const primaryTargets = matchedCombo
+    ? matchedCombo.targets
+        .filter((t) => matchedCombo.allowPaidFallback || t.tier === "free")
+        .map((t) => ({ ...t, isBackup: false }))
+    : [{ ...inferProviderFromModel(req.model), tier: "free" as const, isBackup: false }];
+
+  const triedProviders = new Set<string>();
+  const targetQueue: Array<{
+    provider: string;
+    model: string;
+    accountId?: string;
+    timeoutMs?: number;
+    tier: "free" | "paid";
+    isBackup: boolean;
+  }> = [...primaryTargets];
+
+  let backupInjected = false;
+  let rotationApplied = false;
+  let sawRateLimitOrTransient = false;
+  let lastFailure: {
+    provider: string;
+    accountLabel: string;
+    reason: RotationEvent["reason"];
+    statusCode?: number;
+    backoffMs?: number;
+  } | null = null;
 
   const trace: AttemptTrace[] = [];
   let failoverAttempts = 0;
 
-  for (const target of targets) {
+  const classifyReason = (statusCode?: number, detail?: string): RotationEvent["reason"] => {
+    if (statusCode === 429) return "429_rate_limit";
+    if (statusCode === 402) return "quota_exhausted";
+    if (detail && detail.toLowerCase().includes("circuit open")) return "circuit_open";
+    if (detail && detail.toLowerCase().includes("timeout")) return "timeout";
+    return "upstream_5xx";
+  };
+
+  const injectBackupProvidersIfNeeded = () => {
+    if (backupInjected) return;
+    backupInjected = true;
+    const backupTargets = keyRotationBalancer.getBackupTargets({
+      excludedProviders: triedProviders,
+      allowPaid: Boolean(matchedCombo?.allowPaidFallback),
+      hasCredentials: (prov) => {
+        const spec = findProviderSpec(prov);
+        if (spec && !spec.isEnabled) return false;
+        return getCandidateAccountsForProvider(prov, strategy).length > 0;
+      }
+    });
+    for (const bk of backupTargets) {
+      targetQueue.push({
+        provider: bk.provider,
+        model: bk.model,
+        tier: bk.tier,
+        timeoutMs: 35000,
+        isBackup: true
+      });
+    }
+  };
+
+  for (let tIdx = 0; tIdx < targetQueue.length; tIdx++) {
+    const target = targetQueue[tIdx];
+    triedProviders.add(target.provider.toLowerCase());
+
     const spec = findProviderSpec(target.provider);
     if (spec && !spec.isEnabled) {
       trace.push({
@@ -910,7 +970,8 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
         status: "error",
         statusCode: 403,
         detail: `Provider "${target.provider}" is disabled in Central Provider Registry`,
-        latencyMs: 0
+        latencyMs: 0,
+        isBackup: target.isBackup
       });
       failoverAttempts += 1;
       continue;
@@ -956,6 +1017,13 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
         const gate = endpointResilience.canAttempt(candidate.baseUrl);
         if (!gate.allowed) {
           failoverAttempts += 1;
+          sawRateLimitOrTransient = true;
+          lastFailure = {
+            provider: target.provider,
+            accountLabel: candidate.account?.label || target.provider,
+            reason: "circuit_open",
+            statusCode: 503
+          };
           trace.push({
             provider: target.provider,
             model: target.model,
@@ -964,11 +1032,20 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
             status: "error",
             statusCode: 503,
             detail: gate.reason || "Endpoint circuit open (cooling down)",
-            latencyMs: 0
+            latencyMs: 0,
+            isBackup: target.isBackup
           });
           continue;
         }
       }
+
+      // Record per-key RPM sliding-window hit before dispatch
+      keyRotationBalancer.recordRpmHit(
+        candidate.account?.id,
+        target.provider,
+        candidate.account?.label,
+        candidate.account?.rpmLimit
+      );
 
       const attemptStart = Date.now();
       const res = await dispatchUpstreamCall({
@@ -1011,10 +1088,30 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
 
         recordAccountOutcome({
           accountId: candidate.account?.id,
+          provider: target.provider,
+          label: candidate.account?.label,
+          rpmLimit: candidate.account?.rpmLimit,
           success: true,
           tokensUsed: inputTokens + outputTokens,
+          latencyMs: attemptLatency,
+          statusCode: res.status,
           rateLimitQuota: res.rateLimitQuota
         });
+
+        if (lastFailure) {
+          rotationApplied = true;
+          keyRotationBalancer.recordRotationEvent({
+            fromProvider: lastFailure.provider,
+            fromAccountLabel: lastFailure.accountLabel,
+            toProvider: target.provider,
+            toAccountLabel: candidate.account?.label || target.provider,
+            reason: lastFailure.reason,
+            statusCode: lastFailure.statusCode,
+            backoffMs: lastFailure.backoffMs,
+            isBackupFailover: target.isBackup || lastFailure.provider !== target.provider,
+            success: true
+          });
+        }
 
         trace.push({
           provider: target.provider,
@@ -1023,7 +1120,8 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
           accountLabel: candidate.account?.label || target.provider,
           status: "ok",
           statusCode: res.status,
-          latencyMs: attemptLatency
+          latencyMs: attemptLatency,
+          isBackup: target.isBackup
         });
 
         const totalLatency = Date.now() - startTime;
@@ -1076,6 +1174,8 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
           estimatedCostUsd: cost,
           savedCostUsd: saved,
           failoverAttempts,
+          rotationApplied,
+          backupEndpointUsed: target.isBackup,
           trace
         };
       }
@@ -1090,15 +1190,36 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
           retryAfterMs: res.retryAfterMs
         });
       }
-      recordAccountOutcome({
+      const outcome = recordAccountOutcome({
         accountId: candidate.account?.id,
+        provider: target.provider,
+        label: candidate.account?.label,
+        rpmLimit: candidate.account?.rpmLimit,
         success: false,
         tokensUsed: 0,
+        latencyMs: attemptLatency,
         statusCode: res.status,
         errorMsg: res.error,
         retryAfterMs: res.retryAfterMs,
         rateLimitQuota: res.rateLimitQuota
       });
+
+      const reason = classifyReason(res.status, res.error);
+      if (
+        res.status === 429 ||
+        res.status === 402 ||
+        res.status >= 500 ||
+        reason === "timeout"
+      ) {
+        sawRateLimitOrTransient = true;
+      }
+      lastFailure = {
+        provider: target.provider,
+        accountLabel: candidate.account?.label || target.provider,
+        reason,
+        statusCode: res.status,
+        backoffMs: outcome?.backoffMs
+      };
 
       trace.push({
         provider: target.provider,
@@ -1108,9 +1229,30 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
         status: "error",
         statusCode: res.status,
         detail: res.error || `HTTP ${res.status}`,
-        latencyMs: attemptLatency
+        latencyMs: attemptLatency,
+        isBackup: target.isBackup
       });
     }
+
+    // When all explicit targets are exhausted and we hit rate limits / outages,
+    // automatically expand into the weighted secondary backup provider pool.
+    if (tIdx === targetQueue.length - 1 && !backupInjected && (sawRateLimitOrTransient || candidates.length === 0)) {
+      injectBackupProvidersIfNeeded();
+    }
+  }
+
+  if (lastFailure && backupInjected) {
+    keyRotationBalancer.recordRotationEvent({
+      fromProvider: lastFailure.provider,
+      fromAccountLabel: lastFailure.accountLabel,
+      toProvider: "none",
+      toAccountLabel: "Backup Pool Exhausted",
+      reason: lastFailure.reason,
+      statusCode: lastFailure.statusCode,
+      backoffMs: lastFailure.backoffMs,
+      isBackupFailover: true,
+      success: false
+    });
   }
 
   const totalLatency = Date.now() - startTime;
@@ -1125,7 +1267,7 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
     aloKeyName: req.aloKeyName,
     projectScope: req.projectScope,
     comboId: matchedCombo?.id,
-    provider: targets[0]?.provider || "unknown",
+    provider: primaryTargets[0]?.provider || "unknown",
     model: req.model,
     protocol: req.protocol,
     serviceKind: req.serviceKind || matchedCombo?.serviceKind || "chat",
@@ -1147,7 +1289,7 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
     success: false,
     id: `chatcmpl-${crypto.randomBytes(8).toString("hex")}`,
     model: req.model,
-    provider: targets[0]?.provider || "unknown",
+    provider: primaryTargets[0]?.provider || "unknown",
     comboId: matchedCombo?.id,
     content: "",
     inputTokens: 0,
@@ -1159,6 +1301,8 @@ export async function executeGatewayChat(req: GatewayExecutionRequest): Promise<
     estimatedCostUsd: 0,
     savedCostUsd: 0,
     failoverAttempts,
+    rotationApplied,
+    backupEndpointUsed: false,
     trace,
     error: lastError,
     statusCode: 502
