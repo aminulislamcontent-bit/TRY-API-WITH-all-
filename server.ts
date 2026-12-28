@@ -13,6 +13,7 @@ import * as archiver from "archiver";
 import JSZip from "jszip";
 import crypto from "crypto";
 import { createUnifiedGatewayV1Router, createGatewayControlRouter } from "./src/core/gateway/gatewayRouter";
+import { createEcosystemAdminRouter } from "./src/core/ecosystem/ecosystemRouter";
 import { redactSecretsInText } from "./src/core/security/redact";
 import { buildCsp } from "./src/core/security/csp";
 import { asyncRoute } from "./src/core/utils/asyncRoute";
@@ -4757,6 +4758,7 @@ app.post("/api/chat/custom", async (req, res) => {
 // Mount ALO Unified API Gateway (/v1/*) and Control-Plane (/api/gateway/*)
 app.use("/v1", createUnifiedGatewayV1Router());
 app.use("/api/gateway", createGatewayControlRouter());
+app.use("/api/ecosystem-os", createEcosystemAdminRouter());
 
 // Lightweight health check for Ubuntu PM2 / Nginx / GitHub Actions deploy verification
 app.get(["/healthz", "/api/health"], (_req, res) => {

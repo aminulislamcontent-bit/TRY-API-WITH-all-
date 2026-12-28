@@ -105,6 +105,9 @@ import { updateAgentRunResult } from "./platformStore";
 import { endpointResilience } from "./endpointResilience";
 import { keyRotationBalancer } from "./keyRotationBalancer";
 import { sectorLoopEngine } from "./sectorLoopEngine";
+import { communicationDepartments } from "../ecosystem/communicationAdapters";
+import { virtualWorkforce } from "../ecosystem/virtualWorkforce";
+import { securityCommandCenter } from "../ecosystem/securityCommandCenter";
 
 const V1_CORS_POLICY = parseCorsPolicy(process.env.CORS_ALLOWED_ORIGINS, process.env.NODE_ENV);
 
@@ -1414,6 +1417,106 @@ export function createUnifiedGatewayV1Router() {
     } catch (err: any) {
       return res.status(502).json({ error: { message: redactSecretsInText(err?.message || "Search failed") } });
     }
+  });
+
+  // Unified ALO Ecosystem capabilities under api.alolabs.net/v1 (white-labeled, key-scoped)
+  router.post("/sms", async (req, res) => {
+    const aloKey = authenticateV1(req, res);
+    if (!aloKey) return;
+    if (!securityCommandCenter.getFlags().commDepartments) {
+      return res.status(503).json({ error: { message: "SMS capability is disabled by feature flag." } });
+    }
+    const result = await communicationDepartments.sendSms({
+      to: String(req.body?.to || ""),
+      message: String(req.body?.message || ""),
+      consentVerified: Boolean(req.body?.consentVerified)
+    });
+    return res.status(result.ok ? 200 : 400).json({
+      success: result.ok,
+      gateway: "api.alolabs.net",
+      segmentInfo: (result as any).segmentInfo,
+      status: (result as any).status || (result.ok ? "sent" : "failed"),
+      ...(result.ok ? {} : { error: { message: result.error } })
+    });
+  });
+
+  router.post("/email", async (req, res) => {
+    const aloKey = authenticateV1(req, res);
+    if (!aloKey) return;
+    if (!securityCommandCenter.getFlags().commDepartments) {
+      return res.status(503).json({ error: { message: "Email capability is disabled by feature flag." } });
+    }
+    const result = await communicationDepartments.sendEmail({
+      to: String(req.body?.to || ""),
+      subject: String(req.body?.subject || ""),
+      text: String(req.body?.text || ""),
+      from: typeof req.body?.from === "string" ? req.body.from : undefined,
+      consentVerified: Boolean(req.body?.consentVerified)
+    });
+    return res.status(result.ok ? 200 : 400).json({
+      success: result.ok,
+      gateway: "api.alolabs.net",
+      status: (result as any).status || (result.ok ? "sent" : "failed"),
+      ...(result.ok ? {} : { error: { message: result.error } })
+    });
+  });
+
+  router.get("/usage", (req, res) => {
+    const aloKey = authenticateV1(req, res);
+    if (!aloKey) return;
+    return res.json({
+      success: true,
+      gateway: "api.alolabs.net",
+      keyName: aloKey.name,
+      projectScope: aloKey.projectScope,
+      requestsCount: aloKey.requestsCount,
+      usedTokensToday: aloKey.usedTokensToday,
+      dailyTokenQuota: aloKey.dailyTokenQuota,
+      rpmLimit: aloKey.rpmLimit
+    });
+  });
+
+  router.get("/resources", (req, res) => {
+    const aloKey = authenticateV1(req, res);
+    if (!aloKey) return;
+    const snap = sectorLoopEngine.getSnapshot();
+    // Return only high-level capability availability — never upstream credentials or internal account IDs
+    return res.json({
+      success: true,
+      gateway: snap.branding.publicBrandDomain,
+      capabilities: [
+        "chat",
+        "responses",
+        "models",
+        "images",
+        "videos",
+        "audio",
+        "speech",
+        "search",
+        "sms",
+        "email",
+        "agents",
+        "usage"
+      ],
+      sectors: snap.sectors.map((s) => ({
+        sector: s.sector,
+        available: Boolean(s.activeNode),
+        utilizationPct: s.utilizationPct
+      }))
+    });
+  });
+
+  router.get("/agents", (req, res) => {
+    const aloKey = authenticateV1(req, res);
+    if (!aloKey) return;
+    const wf = virtualWorkforce.getOverview();
+    return res.json({
+      success: true,
+      gateway: "api.alolabs.net",
+      totalEmployees: wf.totalEmployees,
+      departments: wf.departments.map((d) => ({ id: d.id, name: d.name, headcount: d.headcount })),
+      scheduler: wf.scheduler
+    });
   });
 
   return router;

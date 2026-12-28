@@ -60,6 +60,8 @@ import EndpointHealthRulesPanel from "./gateway/EndpointHealthRulesPanel";
 import KeyRotationBalancerPanel from "./gateway/KeyRotationBalancerPanel";
 import AutomatedFailoverPanel from "./gateway/AutomatedFailoverPanel";
 import SectorQuotaLoopsPanel from "./gateway/SectorQuotaLoopsPanel";
+import EcosystemCommandCenter from "./gateway/EcosystemCommandCenter";
+import QuotaLedgerVisualizer from "./gateway/QuotaLedgerVisualizer";
 
 interface UnifiedGatewayHubProps {
   customProviders?: CustomProvider[];
@@ -80,6 +82,7 @@ type AdminSection =
   | "health"
   | "alerts-metrics"
   | "ecosystem"
+  | "ecosystem-os"
   | "platform"
   | "integrations"
   | "audit-logs"
@@ -102,6 +105,7 @@ const ADMIN_SECTIONS: Array<{
   { id: "analytics", label: "Usage Analytics", group: "Observability", icon: BarChart3 },
   { id: "health", label: "Health Monitoring", group: "Observability", icon: HeartPulse },
   { id: "alerts-metrics", label: "Alerts & Simulator", group: "Observability", icon: AlertTriangle },
+  { id: "ecosystem-os", label: "Ecosystem OS", group: "Governance", icon: Shield },
   { id: "ecosystem", label: "Ecosystem Hub", group: "Gateway", icon: Globe },
   { id: "platform", label: "Platform & Agents", group: "Governance", icon: Server },
   { id: "keys", label: "API Keys", group: "Governance", icon: Key },
@@ -3024,10 +3028,12 @@ export default function UnifiedGatewayHub({
 
         {/* 9. QUOTA DASHBOARD */}
         {activeSection === "quotas" && (
-          <div className="space-y-4">
-            <div className="p-4 bg-[#111116] border border-[#23232c] text-xs text-gray-400">
-              Quotas distinguish <strong className="text-emerald-300">Provider-Reported Credits / Rate-Limit Headers</strong> from <strong className="text-indigo-300">Locally Tracked Usage</strong>. Where a provider does not publish credit balances via API, it is explicitly marked <code>Unexposed</code>.
-            </div>
+          <div className="space-y-6">
+            <QuotaLedgerVisualizer gwFetch={gwFetch} onBanner={flash} />
+            <div className="pt-2 border-t border-[#23232c] space-y-3">
+              <div className="text-xs text-gray-400">
+                Connected Account Balances — distinguishes <strong className="text-emerald-300">Provider-Reported Credits / Rate-Limit Headers</strong> from <strong className="text-indigo-300">Locally Tracked Usage</strong>. Where a provider does not publish credit balances via API, it is explicitly marked <code>Unexposed</code>.
+              </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {(state?.accounts || []).map((acct) => {
                 const q = acct.providerQuota;
@@ -3078,6 +3084,7 @@ export default function UnifiedGatewayHub({
                   </div>
                 );
               })}
+            </div>
             </div>
           </div>
         )}
@@ -3653,6 +3660,11 @@ export default function UnifiedGatewayHub({
         {/* 17. PLATFORM CONTROL PLANE & AGENTOS */}
         {activeSection === "platform" && (
           <GatewayPlatformTab gwFetch={gwFetch} onFlash={flash} />
+        )}
+
+        {/* 18. AUTONOMOUS ECOSYSTEM OS COMMAND CENTER */}
+        {activeSection === "ecosystem-os" && (
+          <EcosystemCommandCenter gwFetch={gwFetch} onBanner={flash} />
         )}
       </div>
     </div>
